@@ -23,7 +23,7 @@ All **deployment** configuration is via environment variables, set in `.env` (co
 | `OAUTH_RATE_LIMIT_MAX` / `OAUTH_RATE_LIMIT_WINDOW` | `60` / `1m` | Budget of the OAuth token endpoint (`/api/oauth/token`, and `/api/oauth/revoke` when it ships). Applied per client IP on every request, so failed client authentication spends it, and again per client (the product's id) once the client has authenticated, so one product's retry storm cannot starve another's. The per-client budget is one bucket per product shared by all of that product's users, so raise it for a busy multi-user product. Over it, a 429 `temporarily_unavailable` with `Retry-After`. See [Registering an OAuth client](./oauth-clients.md). |
 | `TRUSTED_PROXIES` | *(empty)* | CIDRs whose direct connections are trusted to speak for a real client via `X-Forwarded-For`. Only requests whose `RemoteAddr` falls in one of these ranges get their `X-Forwarded-For` honored; everyone else's is ignored. **Empty (the default) never trusts `X-Forwarded-For`, and that is correct for compose** — see [auth-design.md](auth-design.md). Set it **only** if you front uzi with your own reverse proxy, and set it to *that proxy's address*, narrowly: a hand-typed CIDR also covers the `agent` container, which shares the network and runs untrusted code by design. |
 | `DATABASE_URL` | set by compose | pgx connection string, built from `POSTGRES_*` and the `db` service name. Not meant to be set directly when using compose. |
-| `DB_MAX_CONNS` | `20` | Maximum pgx pool connections per api replica. Precedence: a valid `DB_MAX_CONNS`; else a `pool_max_conns` in `DATABASE_URL` (URL query or keyword/value form, or a pg service file it references); else `20`. Independent of CPU count: it replaces pgx's `max(4, NumCPU)` default. Budget api replicas × `DB_MAX_CONNS` against Postgres `max_connections` (100 by default, for example under the cnpg mode). See [Database connection memory and sizing](#database-connection-memory-and-sizing-issue-4591) for the per-connection memory side. Must be a positive 32-bit integer; zero, a negative number, trailing junk or overflow logs one boot warning naming the key and falls through to the `DATABASE_URL` value, then `20`. An invalid `pool_max_conns` inside `DATABASE_URL` still fails boot. The effective size and its source (`env`, `dsn` or `default`) are logged once at boot (`db pool sized`). |
+| `DB_MAX_CONNS` | `20` | Maximum pgx pool connections per api replica. Precedence: a valid `DB_MAX_CONNS`; else a `pool_max_conns` in `DATABASE_URL` (URL query or keyword/value form, or a pg service file it references); else `20`. Independent of CPU count: it replaces pgx's `max(4, NumCPU)` default. Budget api replicas × `DB_MAX_CONNS` against Postgres `max_connections` (100 by default, for example under the cnpg mode). See [Database connection memory and sizing](#database-connection-memory-and-sizing-issue-4591) for the per-connection memory side. A few background jobs hold a dedicated PostgreSQL session that is detached from the pool, so it is not counted against this limit; see [Sessions outside the pool](#sessions-outside-the-pool-db_max_conns) before sizing `max_connections`. Must be a positive 32-bit integer; zero, a negative number, trailing junk or overflow logs one boot warning naming the key and falls through to the `DATABASE_URL` value, then `20`. An invalid `pool_max_conns` inside `DATABASE_URL` still fails boot. The effective size and its source (`env`, `dsn` or `default`) are logged once at boot (`db pool sized`). |
 | `JWT_SECRET_FILE` | — (optional) | Path to a file that holds `JWT_SECRET`, for a mounted Docker or Kubernetes secret. Set this or `JWT_SECRET`, never both: the API refuses to start when both are set. The API removes one trailing newline from the file and applies the same checks as to `JWT_SECRET`. A missing or unreadable file stops the start. |
 | `UZI_SECRET_KEY_FILE` | — (optional) | Path to a file that holds `UZI_SECRET_KEY` (the base64 key). Same rules as `JWT_SECRET_FILE`: one of the two forms only, one trailing newline removed, the same boot checks as `UZI_SECRET_KEY`. |
 | `DATABASE_URL_FILE` | — (optional) | Path to a file that holds the complete `DATABASE_URL` connection string, not the password alone. Same rules as `JWT_SECRET_FILE`: one of the two forms only, one trailing newline removed. |
@@ -307,6 +307,14 @@ wake and the old-image reap of an ephemeral worker. Consequences to plan for:
   workers that run the Codex harness. Without one the judge stays queued and health reads "no worker that
   supports Codex provider judges (codex_provider_judge_v1) is online"; the same gates (claim, placement, wake, reap) and rollout notes apply, and
   [A Codex judge on a model provider](./judge.md#a-codex-judge-on-a-model-provider) covers the rolling-deploy caveat.
+- **Codex provider cross-check checkers (#4574).** A plan or code cross-check whose Codex checker runs on the
+  owner's Codex source needs the worker capability `codex_provider_checker_v1` on top of the Codex provider
+  capabilities, advertised by workers that run the Codex harness with cross-check slots. It gates claim and
+  placement (migration 00554 replaces `fn_placement_admitting_workers`).
+  Roll the api first: an older worker lacks the capability, so at the code stage (where the checker runs on
+  the lead's worker) the check fails fast as `checker_unavailable`, and at the plan stage the checker waits up
+  to its deadline for a capable worker, then the plan takes the human gate. Workers rolled first leave the
+  capability unused. See [Cross-check on a Codex provider](./providers.md#cross-check-on-a-codex-provider).
 - **Weekly reserve exempt.** Provider-bound runs, provider judges included, are exempt from the vendor
   [weekly usage reserve](./rate-limits.md#weekly-usage-reserve): it protects vendor allowances only, and
   these runs spend their own gateway key. A run explicitly bound to a vendor credential stays subject to it.
@@ -456,7 +464,7 @@ Matching is exact and case-sensitive after trimming whitespace from the config v
 
 ## Cross-check settings
 
-**Plan cross-check** is a per-user opt-in under **Settings → Run defaults → Cross-check**, not a deployment environment variable. Enabling it requires usable credentials for both Claude and Codex. The requirement is copied onto each new eligible auto-approved run (a run that is not auto-approved snapshots the check-before-review mode instead, below), so toggling the setting does not change a run already created. A Claude lead's plan is checked on Codex and a Codex lead's on Claude, never the same family; round-capable workers automatically revise eligible REVISE outcomes within the server-counted budget. Exhaustion, BLOCK, timeout and other check failures retain the human fallback, with terminal exceptions for irrecoverable delivery losses. A Codex lead needs a worker advertising `cross_check_codex_lead_v1`, and a Claude checker child requires it too; without it the lead parks for a human. A Claude checker whose credential is unavailable or disabled, or whose automatic pool is empty, at claim time fails `checker_unavailable` and the lead parks for a human. See [Cross-check](./cross-check.md) for coverage and evidence display.
+**Plan cross-check** is a per-user opt-in under **Settings → Run defaults → Cross-check**, not a deployment environment variable. Enabling it requires a usable credential for each of Claude and Codex; a selected, usable [model provider](./providers.md#cross-check-on-a-codex-provider) source counts for its engine, and a selected but unusable one refuses it even with that engine's vendor credential. The requirement is copied onto each new eligible auto-approved run (a run that is not auto-approved snapshots the check-before-review mode instead, below), so toggling the setting does not change a run already created. A Claude lead's plan is checked on Codex and a Codex lead's on Claude, never the same family; round-capable workers automatically revise eligible REVISE outcomes within the server-counted budget. Exhaustion, BLOCK, timeout and other check failures retain the human fallback, with terminal exceptions for irrecoverable delivery losses. A Codex lead needs a worker advertising `cross_check_codex_lead_v1`, and a Claude checker child requires it too; without it the lead parks for a human. A Claude checker whose credential is unavailable or disabled, or whose automatic pool is empty, at claim time fails `checker_unavailable` and the lead parks for a human. A Codex checker on a Codex model provider requires a worker advertising `codex_provider_checker_v1` (with the Codex provider capabilities), and a check where either side is provider-bound also goes through the same-model guard, which can end it `checker_unavailable`; see [Cross-check on a Codex model provider](./cross-check.md#checks-on-a-codex-model-provider). See [Cross-check](./cross-check.md) for coverage and evidence display.
 
 | Var | Default | Notes |
 |---|---|---|
@@ -612,6 +620,7 @@ See the [#3509 decision](../adr/1197-transient-recovery-park.md#amendment-2026-1
 |---|---|---|
 | `RUN_TIMEOUT` | `6h` | Base wall-clock budget on a `running` run; the sweeper parks it as `paused` / `budget_exhausted` when exhausted, awaiting an owner decision. Also sent to the worker in the claim payload (`RunTimeoutSeconds`) for its own reference; the server's own sweeper is the actual enforcement. The admin-tunable [Run health](admin-settings.md#run-health) "near timeout" flag fires once a run's active running time (gate waits excluded) reaches a configurable share (default 85%) of this value — or of the run's persisted `budget_wall_seconds` instead, when one is set (a milestone-scaled run's frozen budget, or a non-interactive `uzi handoff` run's `HANDOFF_RUN_TIMEOUT`) — so it always warns proportionally before this parks the run, whatever you set it to. On an `issue` run with an approved (frozen) milestone list, this value is the base the effective wall clock scales from — see [Milestone-scaled budgets](#milestone-scaled-budgets-prd-122-m2) below. A run's owner can also grant that one run more time from the web or CLI ([`uzi run extend`](cli.md#commands)), up to an admin-set maximum per extension (repeatable, within a technical total limit), without changing `RUN_TIMEOUT` itself — see [Giving a run more time](run-health.md#giving-a-run-more-time). |
 | `RUN_WALL_CEILING` | `min(max(24h, RUN_TIMEOUT), 72h)` | Server-enforced ceiling on milestone-scaled, non-interactive handoff, and caller-requested job wall budgets. Unset, empty, or whitespace derives this default; an existing base timeout above 72h still boots, while newly capped timers stay at most 72h. An explicit non-empty value must be at least `1s`, at least `RUN_TIMEOUT`, and at most `72h`; malformed or out-of-range explicit values refuse boot. Applied when the budget freezes; existing frozen budgets and a run's owner extensions stay unchanged. |
+| `UZI_ANALYTICS_SNAPSHOT_INTERVAL` | `4h` | How often the API rebuilds the stored all-time view for the admin all-users scope (`window=all`, UTC, no filter) of Spend (25 `split` x `breakdown` variants), Reliability (5), Capacity, Quality and Flow (one each), which is too slow to compute inside the 8 second request budget. A Go duration of at least `1h`; `0` turns the feature off (Options stops listing `all` and all five sections answer 400 `window all not available for all users`). A set-but-empty, whitespace-only, malformed or negative value, or a nonzero value below `1h`, refuses boot with `UZI_ANALYTICS_SNAPSHOT_INTERVAL must be 0 (off) or a Go duration of at least 1h`. No upper bound; `24h` builds about once a day (not anchored to a time of day). A section builds only when a variant is missing or its oldest stored variant is at least one interval old; failure backoff is per section. Each response carries `snapshot.stale`, true when the snapshot's age is more than twice the interval. Bundled Compose forwards it with unset-only expansion: unset gives `4h`, set-but-empty reaches the API and fails boot. See [All-time view for all users](usage-analytics.md#all-time-view-for-all-users-snapshot). |
 | `HANDOFF_RUN_TIMEOUT` | `4h` | Wall-clock cap for a **non-interactive** `uzi handoff` task run, decoupled from `RUN_TIMEOUT`. Persisted onto the run at create and enforced by the sweeper exactly as `RUN_TIMEOUT` is; clamped to `RUN_WALL_CEILING` (24h by default). A non-positive value persists as NULL, so the sweeper's `COALESCE` falls back to the global `RUN_TIMEOUT`. `--interactive` handoffs persist NULL **and** are excluded from the wall-clock sweep entirely (`SweepRunningTimeout` skips `interactive` runs), so no `RUN_TIMEOUT` deadline applies to them at all — an interactive task's backstop is instead `WORKER_TASK_IDLE_TIMEOUT`, which finalizes it only once it has sat *parked without a follow-up* for that long (continued follow-ups keep the session alive), not a fixed task-wide ceiling. |
 | `RUN_IDLE_TIMEOUT` | `10m` | No-SDK-message idle cap, enforced **worker-side**; read here and shipped in the claim payload (`IdleTimeoutSeconds`). Unaffected by milestone-scaled budgets (below) — it stays the real stall detector regardless of how large the iteration or wall-clock budget grows. |
 | `RUN_MAX_ITERATIONS` | `5` | Cap on completed implement ⇄ review iterations per invocation, enforced worker-side; read here and shipped in the claim payload. Eligible zero-attempt runs with negotiated support park at exhaustion; explicit owner Resume grants a fresh finite iteration allowance without adding wall time. See [Paused at the iteration limit](./run-pause.md#paused-at-the-iteration-limit) for eligibility, compatibility and resume rules. On an `issue` run with an approved (frozen) milestone list, this value is the base the effective iteration ceiling scales from — see [Milestone-scaled budgets](#milestone-scaled-budgets-prd-122-m2) below. |
@@ -861,17 +870,20 @@ Duration values accept the same Go-style strings used server-side (`15s`, `3s`, 
 
 ### Worker Go concurrency defaults
 
-Two optional settings (issue #3382) cap the Go build and runtime parallelism of
-commands the worker launches. Both are **unset by default**: nothing is rendered
-and no `GOFLAGS` or `GOMAXPROCS` is injected.
+Three optional settings (issue #3382) cap the Go build and runtime parallelism, and
+set a soft memory target, for commands the worker launches. All are **unset by
+default**: nothing is rendered and no `GOFLAGS`, `GOMAXPROCS` or `GOMEMLIMIT` is
+injected.
 
 | Worker environment variable | Helm `workers` key | Default | Meaning |
 |---|---|---|---|
 | `WORKER_GO_BUILD_PARALLELISM` | `goBuildParallelism` | empty | Sets `GOFLAGS=-p=N`: how many packages `go build` and `go test` build or run in parallel. |
 | `WORKER_GO_MAXPROCS` | `goMaxProcs` | empty | Sets `GOMAXPROCS=N`: the Go runtime's CPU parallelism. The `go` command's `-p` defaults to `GOMAXPROCS`, so this also bounds package parallelism when no `-p` is set. |
+| `WORKER_GO_MEMLIMIT` | `goMemLimit` | empty | Sets `GOMEMLIMIT`: a per-process soft memory target for the Go runtime's garbage collector. |
 
-String values (quoted YAML, `--set-string`, and the controller and worker
-environment) must be positive decimal digits up to `2147483647`; surrounding
+For `goBuildParallelism` and `goMaxProcs`, string values (quoted YAML,
+`--set-string`, and the controller and worker environment) must be positive
+decimal digits up to `2147483647`; surrounding
 whitespace is trimmed, empty means unset, and leading zeros are accepted
 (`007` is `7`). Zero, signs, fractions, non-digits and larger values are
 rejected: the chart render fails, the controller refuses to start, or the worker
@@ -882,12 +894,31 @@ canonical decimal (`+1` arrives as `1`; in a values file `0x10` and `1e3` also
 arrive as `16` and `1000`, while `--set` decodes only decimal integers). Quote the
 value in YAML or use `--set-string` to have the spelling checked. There is no general `GOFLAGS` passthrough.
 
+`WORKER_GO_MEMLIMIT` / `goMemLimit` has its own rule: a positive integer from `1`
+to `2147483647` followed by a required unit, `MiB` or `GiB` (for example `6GiB`).
+Only ASCII space, tab, CR and LF are trimmed from both ends; empty means unset;
+leading zeros are stripped (`007GiB` is `7GiB`). Lowercase or other units, signs,
+fractions and a missing unit are rejected. In Helm the value must be a string:
+a typed number has no unit and fails the render. An invalid value makes the chart
+render, the controller or the worker refuse to start.
+
+Precedence: `GOFLAGS` and `GOMAXPROCS` set here always win. `GOMEMLIMIT` instead
+yields to a run variable named `GOMEMLIMIT`, which reaches only lead-lane agent
+Bash (Claude) and Codex commands, including Codex delegated (subagent) commands
+and the worker's Codex Go helpers. Worker checks, JavaScript installs, the
+PR-description helper and non-lead lanes always get the operator value. A
+`GOMEMLIMIT` from a provisioned tool profile does not win: the operator value
+replaces it. The
+validation guarantee is only that a malformed operator value never reaches Go; a
+malformed run variable named `GOMEMLIMIT` still makes Go programs fail to start
+(existing behaviour).
+
 The values apply to the scrubbed environment of Claude commands (native and
 guarded), Codex commands, worker-run checks and JavaScript dependency installs.
-Compose relays both variables from `.env`; hosted workers use the chart keys,
-and the controller receives them as `UZI_WORKER_GO_BUILD_PARALLELISM` and
-`UZI_WORKER_GO_MAXPROCS` and relays them into worker pods. Setting or changing
-either hosted value rolls every hosted worker pod once it holds no non-terminal
+Compose relays all three variables from `.env`; hosted workers use the chart keys,
+and the controller receives them as `UZI_WORKER_GO_BUILD_PARALLELISM`,
+`UZI_WORKER_GO_MAXPROCS` and `UZI_WORKER_GO_MEMLIMIT` and relays them into worker pods. Setting or changing
+any hosted value rolls every hosted worker pod once it holds no non-terminal
 run; compose and self-run workers
 pick it up on restart. Both the controller and the worker image must come from a
 release containing this change; older ones ignore the settings.
@@ -899,11 +930,17 @@ Limits:
 - An explicit `-p` flag, or a command or Taskfile that sets its own `GOFLAGS`,
   replaces `-p=N`. `GOMAXPROCS` still applies, so `goMaxProcs` is the more
   robust knob.
-- It does not cap per-test internal concurrency, child processes or memory, and
-  command code can replace its own environment.
+- It does not cap per-test internal concurrency or child processes, and command
+  code can replace its own environment.
+- `GOMEMLIMIT` is per process, not a total, and covers only Go processes (not
+  Postgres or other non-Go programs). It is a soft GC target, not enforcement: set
+  below a command's live heap it makes the GC thrash, so size it for the heaviest
+  command. Inline overrides such as a Taskfile recipe's own `GOMEMLIMIT=12GiB`
+  (`deadcode:api`) win. Enforcement is the worker memory guard (opt-in
+  `WORKER_MEMORY_GUARD_ENABLED`) or the container limit.
 - On Codex, the worker's own Go helper processes (supervisor, sandbox and
   file-operation helper) launched with the command environment also inherit
-  `GOMAXPROCS`.
+  `GOMAXPROCS` and `GOMEMLIMIT`.
 
 See [Worker setup](./worker-setup.md#3-run-the-worker) for supplying the values
 to a self-run worker.
@@ -1273,6 +1310,70 @@ CI-watch artifact inputs reuse sealed job-file storage, the per-owner and instan
 
 **Helm.** The chart renders `DB_STORAGE_CAPACITY_BYTES` itself from `database.simple.storage.size` (simple mode) or `postgres.cluster.storage.size` (`database.mode: cnpg`), converting the Kubernetes quantity (`8Gi`, `500M`, `8e9`, a plain byte count) to bytes, rounded up. The render fails for an invalid quantity, a nonpositive one, one above 1 EiB, or when `api.config` also sets the key (a duplicate ConfigMap key). With `database.mode: external` the chart cannot know the size: set `api.config.DB_STORAGE_CAPACITY_BYTES` as a quoted string (`DB_STORAGE_CAPACITY_BYTES: "107374182400"`); an unquoted number is parsed by Helm as a float and renders as `1.073741824e+11`, which the api rejects (`db.size` reads `na`, with only a boot warning). In simple mode the PVC comes from a StatefulSet volume claim template, so the rendered capacity is the size at creation; after expanding the PVC by hand follow the steps in the comment above `database.simple.storage.size` in `deploy/chart/values.yaml`. `task render:db-capacity-check` asserts the rendering offline (needs `helm` and `yq`; CI runs it through `task render:openshift-check`). Docker Compose: `docker-compose.yml` does not pass the variable through, so `db.size` reads `na` until you add `DB_STORAGE_CAPACITY_BYTES` to the api service's `environment`, set to the size you want to budget for the `pgdata` volume.
 
+## History retention (issue #4695)
+
+uzi records three kinds of analytics history that nothing deletes by age by default: [PR merge and close history](pr-history.md), [provider usage history](provider-usage-history.md) (Anthropic and Codex) and [worker capacity samples](worker-capacity-samples.md). Age-based expiry is opt-in.
+
+| Var | Default | Notes |
+|---|---|---|
+| `UZI_HISTORY_RETENTION` | *(unset, off)* | A Go duration (`720h`; there is no `d` unit, so 30 days is `720h`). Unset, empty, `0` and `0s` all mean off: nothing is deleted and the pass does no database work. The minimum is `24h`; there is no maximum. A negative, shorter-than-`24h` or malformed value **aborts boot** with an error naming the setting (`parseHistoryRetention` in `api/internal/config/config.go`). uzi suggests no age: choose one that matches how long you need the history. |
+
+**Helm.** There is no first-class chart value. Set it in the freeform `api.config` map, as for the other settings in this file, for example `api.config.UZI_HISTORY_RETENTION: "720h"`.
+
+### What is deleted
+
+The `history_retention` sweeper pass (`api/internal/historyretention/retention.go`) deletes ordinary history older than `statement_timestamp() - UZI_HISTORY_RETENTION`, a cutoff read from the database clock:
+
+| Table | Expiry column | Rows never deleted |
+|---|---|---|
+| `pr_history_events` | `observed_at` | `first_merge` events |
+| `anthropic_usage_samples` | `bucket_start` | none |
+| `codex_usage_samples` | `bucket_start` | none |
+| `worker_capacity_samples` | `bucket_start` | none |
+
+`pr_history_heads` is never touched. The protected records (`pr_history_heads` and `first_merge` events) keep the existing repository cascade, and the owner and repository cascades are unchanged by this setting.
+
+**Deletes are irreversible.** A database backup taken before you enable it is the only recovery.
+
+### Growth, to size an age
+
+Measured on PostgreSQL 17 with synthetic data; they are figures to size from, not predictions for your workload.
+
+- PR history: about 223 B per `pr_history_events` row and about 206 B per `pr_history_heads` row (10,000 PRs, 3 events each). Heads grow by one per PR uzi records (any state); kept `first_merge` events grow by one per merged PR.
+- Anthropic usage: about 22.9 MB per identity-year.
+- Codex usage: about 70 MB per typical identity-year and 224 MB for the largest measured; a less compressible admissible sample takes more still.
+- Worker capacity: about 22 MiB per worker-year (218 B per row).
+
+The per-profile tables are in [provider usage history](provider-usage-history.md#growth) and [worker capacity samples](worker-capacity-samples.md#growth).
+
+### Cost per tick and how a backlog drains
+
+- Each sweeper tick spends at most a 2 s client budget. A cross-replica session advisory try-lock lets a second replica skip the tick.
+- Each tick deletes at most 1000 rows per table, oldest first, and the starting table rotates between ticks.
+- Each batch runs with a 300 ms statement timeout and a 200 ms lock timeout. On a statement timeout the table's batch halves (floor 50 rows) and the size that timed out is remembered: the batch then grows back below that size for 20 successful ticks before it probes upward again. A warning names the table after 5 consecutive timeouts, and also when it keeps deleting full batches below the maximum (every 20th), which means a backlog may be growing.
+- A table whose 50-row batch still exceeds 300 ms makes no progress, and the warning names it.
+- The first enable drains at most 1000 rows per table per tick. With full batches, that outpaces the stated sample workload of about 1000 rows per minute per table only while `SWEEP_INTERVAL` (default `15s`) is under 60 s. That is a theoretical ceiling: actual drain depends on the cadence, the committed batch sizes and failed ticks.
+
+Measured (PostgreSQL 17, 1M-row synthetic fixtures, compressed time; one workload, so indications only): with the shipped indexes there were no statement timeouts in a backlog drain or a churn run on any of the four tables. In a 5-minute real-engine smoke (about 30,000 to 35,000 expired rows per table on the 1M-row fixtures, no writer) the slowest tick took 35 ms and 20,000 rows were deleted per table in 20 ticks. A cold first batch on one table took under 16 ms including open and close (the delete statement under 14 ms); "cold" there means emptied PostgreSQL buffers, not an emptied host cache. PostgreSQL 16 was not measured.
+
+### Indexes and the boot-time build
+
+Migrations 00555 to 00558 add four btree indexes: `pr_history_events (observed_at) WHERE NOT first_merge`, and one on `bucket_start` for each of the three sample tables. They are built with `CREATE INDEX CONCURRENTLY` at boot, one non-transactional migration each, and they are built and maintained **even while retention is off**. The migration comments carry the measurements behind the choice of btree over BRIN. Migration 00567 adds one more build of the same kind, a partial unique index on `run_user_inputs (client_ref) WHERE client_ref IS NOT NULL` (PRD #4847); it is not a retention index and is built regardless of the retention setting.
+
+- **Do not drop them.** Without a valid index each batch sorts every expired row and will likely hit the statement timeout.
+- **The build can be slow.** `CREATE INDEX CONCURRENTLY` waits for transactions that modified the table before each of its two scans, then for every transaction holding an older snapshot, and the four builds run back to back. While one runs it blocks VACUUM and autovacuum on that table, and the index's write-ahead log is shipped to replicas.
+- **The API is down during the build anyway** (the chart's api Deployment uses `Recreate`), so the upgrade is not zero-downtime.
+- **A slow or blocked build can crash-loop the API.** The chart's `startupProbe` allows 300 s (`periodSeconds: 5` times `failureThreshold: 60` in `deploy/chart/values.yaml`); the kubelet kills a pod that is still migrating after that. On large tables, or with long-running database clients, raise `api.startupProbe.failureThreshold` for the upgrade.
+- **Building the index by hand first does not help.** The migration drops and rebuilds a same-named index that no migration recorded.
+- **Recovery** from an interrupted build is to restart the API: the migration is re-run from its `DROP INDEX`.
+- **Exactly one migrating API process per database**, on every deployment path. The migration relies on a single migrator, and two at once can drop each other's build. For the chart that means `api.replicaCount: 1` during the upgrade, which the chart does not enforce; for Docker Compose, one stack per database.
+- **Decision (#4788): the existing concurrent builds stay on the boot path.** This covers only the 24 migrations, from 00208 to 00567, that run `CREATE INDEX CONCURRENTLY` (or `CREATE UNIQUE INDEX CONCURRENTLY`) in SQL. It is not a rule for future migrations. Goose runs at boot before the API serves, and moving builds off that path would need a new background-migration mechanism with its own ordering, recovery and readiness semantics. The limits above still apply: one migrating API per database stays an operator prerequisite the chart does not enforce, and raising `api.startupProbe.failureThreshold` only lengthens the startup window. A build waiting on a long-running transaction continues once that transaction ends (find it in `pg_stat_activity`); if the startup probe killed the pod or the build failed meanwhile, restart the API, which re-runs the migration from its `DROP INDEX`. A unique build that fails on duplicate keys fails again on every retry until the duplicates are resolved.
+- **Direct database connection.** The retention pass holds one pinned connection for its session advisory lock, so a direct connection to PostgreSQL is assumed, with no transaction-mode pooler between the API and the database.
+
+### Long-held snapshots slow retention
+
+Long-running or idle-in-transaction sessions, `pg_dump`, and lagging replicas with `hot_standby_feedback` on hold back vacuum and slow every batch, and can make it time out until they end. Retention then resumes by itself.
+
 ## Run-usage history refold (PRD #1079)
 
 Each Claude Agent SDK `query()` call reports only its own leg's cost, not a session
@@ -1414,6 +1515,58 @@ The estimate assumes every pool connection has been opened and used; pgxpool ope
 lazily and closes idle ones after 30 minutes. The chart's api Deployment uses `Recreate`, so
 a rollout adds no overlapping pool. Figures come from PostgreSQL 17.12 with a small synthetic
 fixture and 100 ms sampling; CNPG may run a different major version.
+
+### Sessions outside the pool (`DB_MAX_CONNS`)
+
+`DB_MAX_CONNS` caps the connections the pgx pool counts. A few jobs need a session of their
+own, because they hold session-level settings or a session advisory lock for their whole run.
+They take a connection from the pool and then *hijack* it (`pgxpool` `Hijack()`). A hijacked
+connection leaves the pool's accounting at the moment of the hijack, not when PostgreSQL
+retires the backend, so the pool slot is free again while the backend still exists. Each
+backend detached at the same time is therefore one PostgreSQL connection **beyond**
+`DB_MAX_CONNS`, per api replica.
+
+The detached-session holders (the non-test `Hijack()` call sites):
+
+- **Analytics snapshot build** (`api/internal/store/analytics_precomputed.go`, started by the
+  scheduler in `api/internal/analyticsprecompute`). Only runs when
+  `UZI_ANALYTICS_SNAPSHOT_INTERVAL` (see [All-time view for all users](usage-analytics.md#all-time-view-for-all-users-snapshot)) is not `0`. At most one per api
+  process (a pass is single-flight and works its sections one after another), held for one
+  section's build, all sections bounded by one shared 10 minute pass budget; its cleanup runs under its own close timeout. A section that loses the try-lock closes
+  its session immediately.
+- **History retention pass** (`api/internal/store/history_retention.go`).
+- **Worker capacity sample pass** (`api/internal/store/worker_capacity_sample_lock.go`).
+  These two run as sweeper passes (`api/cmd/server/main.go`), and the sweeper runs its passes
+  one after another, so at most one of them is open per process. Either can overlap a
+  snapshot build.
+- **Checkpoint retention** (`api/internal/workersvc/checkpoint_retention.go`) is the odd one
+  out. It holds a normal, counted pool lease for its locked section and returns it to the
+  pool after a false try-lock or a proven unlock. It hijacks and closes the connection only
+  when the lock state is uncertain (a failed try-lock, or an unlock that errors or reports the
+  lock was not held), so its backend leaves the accounting only during that teardown. Concurrent retention operations are bounded in the
+  application by a per-service semaphore of 2 (`retentionSem` in
+  `api/internal/workersvc/service.go`), held through cleanup.
+
+Three limits are different things and should not be read as one:
+
+- *Application-side concurrency*: how many of the sessions above can be open at once (the
+  bounds listed per holder).
+- *Cleanup deadlines*: how long the api waits when it closes a session (the close timeouts).
+- *Server-side backend lifetime*: a `Close` that returns does not prove PostgreSQL has retired
+  the backend. It ends when the server observes the disconnect, so a backend can briefly
+  outlive the api's own bookkeeping.
+
+Budget against PostgreSQL `max_connections` starting from api replicas × `DB_MAX_CONNS`, then
+add, per api replica, headroom for each backend that can be detached at the same time, using
+the per-holder bounds above: at most one snapshot build (only while
+`UZI_ANALYTICS_SNAPSHOT_INTERVAL` is not 0), at most one of the two sweeper passes, and up to
+two checkpoint-retention teardowns. Also leave a margin for backends PostgreSQL has not yet
+retired after the api closed them (see server-side backend lifetime above).
+
+Isolation: session settings and session advisory locks never return to the pool. The three
+detach-first holders (snapshot build, history retention, worker capacity sample) close their
+connection on every close and failed-open path, and checkpoint retention returns a lease to
+the pool only after a false try-lock or a proven unlock.
 
 ## Current Codex worker baseline
 

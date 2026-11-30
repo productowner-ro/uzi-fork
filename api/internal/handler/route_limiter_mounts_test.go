@@ -66,7 +66,7 @@ var limiterNames = [...]string{
 	limOAuth,
 }
 
-// The limiter names, as constants so a typo in the 389-row table below is a compile
+// The limiter names, as constants so a typo in the 483-row table below is a compile
 // error rather than a failing row. Spelled `lim*` rather than matching the parameter
 // names exactly, so nothing here shadows a parameter inside Routes.
 //
@@ -229,7 +229,9 @@ var limiterNames = [...]string{
 // PUT and DELETE /api/repos/{id}/env/{name}, POST .../disable and .../enable; local DB reads and
 // writes with no forge call), making 421 rows; re-tallied at that change. M2 puts the four writes
 // under authLimiter (the per-user secret-write budget) and adds the noLimiter worker route
-// GET /api/worker/runs/{id}/run-env-redact (422 rows).
+// GET /api/worker/runs/{id}/run-env-redact (422 rows). M4 adds the five user-level routes
+// (GET /api/me/env/, PUT and DELETE /api/me/env/{name}, POST .../disable and .../enable), five more rows; re-tallied at this change, len(wantRouteMounts) is 489 (the 422 figure above predates other
+// routes added since and was not carried forward row by row).
 // THIS SENTENCE IS DOWNSTREAM OF ANY NEW ROUTE — see the note above wantRouteMounts for
 // which lines a mount-adder owns.
 //
@@ -319,6 +321,13 @@ var wantRouteMounts = []routeMount{
 	{"PATCH", "/api/admin/providers/{id}", noLimiter},
 	{"POST", "/api/admin/providers/{id}/retire", noLimiter},
 	{"DELETE", "/api/admin/providers/{id}", noLimiter},
+	// PRD #4540: the organization key writes are local DB writes. The admin Test dials the definition's
+	// own gateway but is limited inside the handler (one in flight per definition, four instance-wide,
+	// 30 per definition per hour), not by a route limiter.
+	{"PUT", "/api/admin/providers/{id}/key", noLimiter},
+	{"DELETE", "/api/admin/providers/{id}/key", noLimiter},
+	{"PATCH", "/api/admin/providers/{id}/key/enabled", noLimiter},
+	{"POST", "/api/admin/providers/{id}/test", noLimiter},
 	// PRD #3989: admin-issued reset link, a cookie-only admin DB write with no per-user limiter.
 	{"POST", "/api/admin/users/{id}/reset-link", noLimiter},
 	{"POST", "/api/admin/egress-profiles", noLimiter},
@@ -353,6 +362,8 @@ var wantRouteMounts = []routeMount{
 	// owner-scoped DB write → noLimiter, like the CLI-token revoke above.
 	{"DELETE", "/api/me/product-tokens/{id}", noLimiter},
 	{"DELETE", "/api/me/memory/{id}", noLimiter},
+	// PRD #4416 M4: the user-level environment variable writes, limAuth like the repo ones.
+	{"DELETE", "/api/me/env/{name}", limAuth},
 	{"DELETE", "/api/me/secrets/anthropic_token", noLimiter},
 	{"DELETE", "/api/me/secrets/anthropic_token/{id}", noLimiter},
 	// PRD #1147 M1 codex credential deletes: owner-scoped DB delete, no forge call, no
@@ -554,6 +565,11 @@ var wantRouteMounts = []routeMount{
 	{"GET", "/api/me/secrets/", noLimiter},
 	{"GET", "/api/me/secrets/{kind}/{id}/dependents", noLimiter},
 	{"GET", "/api/me/settings/", noLimiter},
+	// Issue #4784: per-user module documents, cookie-only local DB reads and writes, no
+	// forge call and no spend -> noLimiter.
+	{"GET", "/api/modules/{module_id}/user-data/", noLimiter},
+	{"PUT", "/api/modules/{module_id}/user-data/", noLimiter},
+	{"DELETE", "/api/modules/{module_id}/user-data/", noLimiter},
 	{"GET", "/api/me/slack/", noLimiter},
 	// PRD #1349 M5: the owner-wide custody hold list + aggregate. Owner-scoped RequireUser read,
 	// no forge call, no token spend → noLimiter, like the owner recovery-archive reads.
@@ -581,9 +597,19 @@ var wantRouteMounts = []routeMount{
 	{"GET", "/api/repos/{id}/ci/runs/{run_id}", limForge},
 	{"GET", "/api/repos/{id}/tool-profile", noLimiter},
 	{"GET", "/api/repos/{id}/env", noLimiter},
+	{"GET", "/api/me/env/", noLimiter},
 	// Issue #3811: owner-only bounded local history reads, no forge call or token spend.
 	{"GET", "/api/cross-checks", noLimiter},
 	{"GET", "/api/cross-checks/availability", noLimiter},
+	{"POST", "/api/evals", noLimiter},
+	{"GET", "/api/evals/{id}", noLimiter},
+	{"POST", "/api/evals/{id}/confirm", noLimiter},
+	{"GET", "/api/evals/{id}/trials/{trial}/patch", noLimiter},
+	// Issue #4809 M2: owner-scoped local reads and state changes, no forge call or token spend.
+	{"GET", "/api/evals", noLimiter},
+	{"GET", "/api/evals/{id}/report", noLimiter},
+	{"POST", "/api/evals/{id}/cancel", noLimiter},
+	{"DELETE", "/api/evals/{id}", noLimiter},
 	{"GET", "/api/runs/", noLimiter},
 	{"GET", "/api/runs/{id}", noLimiter},
 	// PRD #1296 M2 owner recovery-archive routes. noLimiter — owner-scoped DB reads/writes
@@ -844,6 +870,8 @@ var wantRouteMounts = []routeMount{
 	// follow-up): relocated from /admin to owner-or-admin /repos (D4). Adopt/provision
 	// make forge calls but are infrequent manual actions, not user-spammable proxying,
 	// so they wear no per-user limiter → noLimiter, as in the admin write group they left.
+	{"POST", "/api/me/env/{name}/disable", limAuth},
+	{"POST", "/api/me/env/{name}/enable", limAuth},
 	{"POST", "/api/repos/{id}/env/{name}/disable", limAuth},
 	{"POST", "/api/repos/{id}/env/{name}/enable", limAuth},
 	{"POST", "/api/repos/{id}/github-project-sync", noLimiter},
@@ -1027,6 +1055,9 @@ var wantRouteMounts = []routeMount{
 	{"POST", "/api/worker/runs/{id}/held-publication", noLimiter},
 	// Issue #4007: the terminal-preservation upload, worker-authenticated and unlimited like the held-work upload above.
 	{"POST", "/api/worker/runs/{id}/terminal-preservation", noLimiter},
+	{"POST", "/api/worker/runs/{id}/eval-artifact", noLimiter},
+	{"GET", "/api/worker/runs/{id}/eval-grade-input", noLimiter},
+	{"POST", "/api/worker/runs/{id}/eval-grade-result", noLimiter},
 	// PRD #4416 M2: the run-env redact maintenance read. Worker-authenticated, no per-user limiter.
 	{"GET", "/api/worker/runs/{id}/run-env-redact", noLimiter},
 	{"POST", "/api/worker/runs/{id}/review", noLimiter},
@@ -1189,6 +1220,7 @@ var wantRouteMounts = []routeMount{
 	{"GET", "/api/repos/{id}/issue-tracker-link/states", limForge},
 	{"PUT", "/api/repos/{id}/issue-tracker-link/states", limForge},
 	{"PUT", "/api/repos/{id}/tool-profile", noLimiter},
+	{"PUT", "/api/me/env/{name}", limAuth},
 	{"PUT", "/api/repos/{id}/env/{name}", limAuth},
 	// PRD #35 Decision 7, the per-run toggle. noLimiter for the same reason as
 	// /me/wait-on-limit: one owner-scoped boolean UPDATE, no spend, no forge write,

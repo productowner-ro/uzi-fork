@@ -67,8 +67,8 @@ func TestAnalyticsSpendStatementsDoNotDrift(t *testing.T) {
 	norm := func(block, drop string) string {
 		var out []string
 		for i, line := range strings.Split(block, "\n") {
-			if i == 0 || strings.HasSuffix(line, drop) {
-				continue // the "-- name:" line, or a line only the other statement has
+			if i == 0 || strings.HasSuffix(line, drop) || strings.HasPrefix(strings.TrimSpace(line), drop+":") {
+				continue // the "-- name:" line, a line only the other statement has, or a comment only it carries
 			}
 			out = append(out, strings.TrimRight(line, " "))
 		}
@@ -93,6 +93,9 @@ func TestAnalyticsSpendStatementsDoNotDrift(t *testing.T) {
 	tagged := func(block string) (ownerOnly, allOnly []string) {
 		for _, line := range strings.Split(block, "\n") {
 			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "--") {
+				continue // a comment-only line (prefixed "-- all-only:") is not a predicate
+			}
 			if strings.Contains(line, "-- owner-only") {
 				ownerOnly = append(ownerOnly, line)
 			}
@@ -108,7 +111,22 @@ func TestAnalyticsSpendStatementsDoNotDrift(t *testing.T) {
 		"AND r.user_id = @user_id::uuid  -- owner-only",
 		"AND w.user_id = @user_id::uuid  -- owner-only",
 	}
-	wantAllOnly := []string{"true AS repo_shown,  -- all-only"}
+	// Issue #4700 M3: the stored-fold branch of model_fold is the all-scope statement's only
+	// other difference (the owner statement never reads folds).
+	wantAllOnly := []string{
+		"true AS repo_shown,  -- all-only",
+		"AND NOT (c.status IN ('completed', 'failed', 'cancelled') AND EXISTS (SELECT 1 FROM run_usage_fold_state fs WHERE fs.run_id = c.id AND NOT fs.stale))  -- all-only",
+		"UNION ALL  -- all-only",
+		"SELECT c.id, mm.model, mm.input_tokens, mm.cache_read_tokens, mm.cache_creation_tokens,  -- all-only",
+		"mm.output_tokens, mm.cost_usd, mm.cost_status  -- all-only",
+		"FROM (  -- all-only",
+		"SELECT c.id FROM cohort c  -- all-only",
+		"WHERE c.kind <> 'chat' AND c.status IN ('completed', 'failed', 'cancelled')  -- all-only",
+		"INTERSECT  -- all-only",
+		"SELECT fs.run_id FROM run_usage_fold_state fs WHERE NOT fs.stale  -- all-only",
+		") c  -- all-only",
+		"LEFT JOIN run_usage_model_folds mm ON mm.run_id = c.id  -- all-only",
+	}
 	gotOO, gotAO := tagged(owner)
 	if !reflect.DeepEqual(gotOO, wantOwnerOnly) || len(gotAO) != 0 {
 		t.Errorf("owner statement tagged lines:\n owner-only %q\n all-only %q\nwant owner-only %q and no all-only", gotOO, gotAO, wantOwnerOnly)
@@ -213,6 +231,14 @@ const analyticsSpendDocLiteral = `{
      "run_status": "completed", "usage_status": "metered", "primary_model": "claude-opus",
      "created_at": "2026-11-24T10:00:00.000000Z", "cost": "7.654321", "input_tokens": 1, "cache_read_tokens": 2,
      "cache_creation_tokens": 3, "output_tokens": 4, "repo_key": "no_repo", "repo_id": null, "repo_path": null,
+     "issue_iid": null, "issue_title": "job title", "mr_iid": null,
+     "user_id": "22222222-2222-4222-8222-222222222222", "user_email": "a@example.test"},
+    {"run_id": "44444444-4444-4444-8444-444444444444", "kind": "issue", "harness": "claude",
+     "run_status": "completed", "usage_status": "metered", "primary_model": "claude-opus",
+     "created_at": "2026-11-24T09:00:00.000000Z", "cost": "1.000000", "input_tokens": 1, "cache_read_tokens": 2,
+     "cache_creation_tokens": 3, "output_tokens": 4, "repo_key": "33333333-3333-4333-8333-333333333333",
+     "repo_id": "33333333-3333-4333-8333-333333333333", "repo_path": "org/repo",
+     "issue_iid": 42, "issue_title": "", "mr_iid": 7,
      "user_id": "22222222-2222-4222-8222-222222222222", "user_email": "a@example.test"}
   ],
   "breakdown": {"dimension": "repo", "rows": [
@@ -255,8 +281,17 @@ func TestDecodeAnalyticsSpendDoc(t *testing.T) {
 	if r := doc.CostPerMergedPR.Current.Reason; r == nil || *r != store.AnalyticsReasonNoMergedPRs {
 		t.Errorf("cost_per_merged_pr reason = %v", r)
 	}
-	if len(doc.TopRuns) != 1 || doc.TopRuns[0].Cost != "7.654321" || doc.TopRuns[0].UserEmail != "a@example.test" {
-		t.Errorf("top_runs = %+v", doc.TopRuns)
+	if len(doc.TopRuns) != 2 || doc.TopRuns[0].Cost != "7.654321" || doc.TopRuns[0].UserEmail != "a@example.test" {
+		t.Fatalf("top_runs = %+v", doc.TopRuns)
+	}
+	// Null identity keys decode to nil (a no_repo job has a title but no numbers).
+	if a := doc.TopRuns[0]; a.IssueIID != nil || a.MRIID != nil || a.IssueTitle == nil || *a.IssueTitle != "job title" {
+		t.Errorf("null identity top run = %+v", a)
+	}
+	// Set identity keys decode to values, an empty stored title stays "" (not nil).
+	if b := doc.TopRuns[1]; b.IssueIID == nil || *b.IssueIID != 42 || b.MRIID == nil || *b.MRIID != 7 ||
+		b.IssueTitle == nil || *b.IssueTitle != "" {
+		t.Errorf("set identity top run = %+v", b)
 	}
 	if len(doc.Breakdown.Rows) != 1 || doc.Breakdown.Rows[0].Outcomes.Failed != 1 || doc.Breakdown.Rows[0].MergedPRs != 1 ||
 		doc.Breakdown.Rows[0].ElapsedP90Seconds.Value == nil || *doc.Breakdown.Rows[0].ElapsedP90Seconds.Value != 120 {

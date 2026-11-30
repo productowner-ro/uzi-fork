@@ -140,6 +140,9 @@ func (f *wcsFx) run(owner uuid.UUID, kind, status string, worker uuid.UUID) uuid
 		add("repo_id", repo)
 		add("pipeline_id", f.n)
 		add("pipeline_ref", "refs/heads/main")
+	case "eval_trial":
+		add("repo_id", repo)
+		add("report_only", true)
 	case "prompt":
 		add("repo_id", repo)
 	case "task":
@@ -463,6 +466,8 @@ func TestWorkerCapacitySampleOccupancyLiveDB(t *testing.T) {
 	for i, st := range []string{"claimed", "running", "awaiting_approval", "awaiting_input", "awaiting_followup"} {
 		f.run(owner, []string{"issue", "prompt", "task", "ci_fix", "self_improve"}[i], st, all)
 	}
+	trial := f.worker(owner, wcsWorkerOpts{heartbeat: &hb})
+	f.run(owner, "eval_trial", "claimed", trial)
 	// chat is counted separately from ordinary
 	chat := f.worker(owner, wcsWorkerOpts{heartbeat: &hb})
 	f.run(owner, "chat", "running", chat)
@@ -488,6 +493,7 @@ func TestWorkerCapacitySampleOccupancyLiveDB(t *testing.T) {
 	f.exec(`UPDATE runs SET status='running', worker_id=$2 WHERE id=$1`, isoRun, isoID)
 
 	f.tick(0, 100)
+	wantCounts(t, "eval trial ordinary slot", f.sampleAt(trial, 0), "owner", 1, 0, 0)
 	wantCounts(t, "all statuses", f.sampleAt(all, 0), "owner", 5, 0, 0)
 	wantCounts(t, "chat separate", f.sampleAt(chat, 0), "owner", 1, 0, 1)
 	wantCounts(t, "lane + ordinary cross-check", f.sampleAt(lane, 0), "owner", 1, 1, 0)
@@ -941,12 +947,19 @@ type wcsProbe struct {
 	conns      []net.Conn
 	lastSQL    string
 	afterSetup func() // runs when the session-settings statement has just completed
+	// onQueryStart, when set, runs at the start of every statement with its SQL text, before
+	// anything is sent: a test uses it to end the connection around one particular statement.
+	onQueryStart func(sql string)
 }
 
 func (p *wcsProbe) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
 	p.mu.Lock()
 	p.lastSQL = d.SQL
+	hook := p.onQueryStart
 	p.mu.Unlock()
+	if hook != nil {
+		hook(d.SQL)
+	}
 	return ctx
 }
 

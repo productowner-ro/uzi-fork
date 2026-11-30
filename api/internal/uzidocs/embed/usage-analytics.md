@@ -46,7 +46,7 @@ bill. Capacity reports no dollars.
 
 | Parameter | Values | Default | Notes |
 |---|---|---|---|
-| `window` | `7d`, `30d`, `90d`, `all` | `30d` | Calendar dates, see [Calendar](#calendar). The admin all-users scope (`user` omitted or `user=all`) has no `all`: Options lists only `7d`, `30d`, `90d` there, and Spend, Reliability, Capacity, Quality and Flow reject `window=all` with a 400. Owner and admin `user=<uuid>` keep `all`. Options accepts and ignores `window`. |
+| `window` | `7d`, `30d`, `90d`, `all` | `30d` | Calendar dates, see [Calendar](#calendar). On the admin all-users scope (`user` omitted or `user=all`), `all` is served for Spend, Reliability, Capacity, Quality and Flow from a [scheduled snapshot](#all-time-view-for-all-users-snapshot): Options lists it there only while `UZI_ANALYTICS_SNAPSHOT_INTERVAL` is not `0`, and with the setting at `0` all five reject `window=all` with a 400. Owner and admin `user=<uuid>` keep `all`. Options accepts and ignores `window`. |
 | `tz` | an IANA name | `UTC` | Must be known to both the database and the server. Empty, `Local` and names over 64 characters are invalid. |
 | `repo` | a repo UUID | none | Hyphenated 36-character form only. |
 | `harness` | `claude`, `codex` | none | |
@@ -58,9 +58,22 @@ bill. Capacity reports no dollars.
 - Every invalid value is a 400 naming its parameter (`invalid window`,
   `invalid tz`, ...). The message never echoes the value, SQL or other
   sensitive text.
-- Spend, Reliability, Capacity, Quality and Flow on the admin all-users scope with `window=all` are a 400,
-  `window all not available for all users`. It is answered before any
-  analytics database work (authentication runs first) and is not a 503.
+- Spend, Reliability, Capacity, Quality and Flow on the admin all-users scope with
+  `window=all` are a 400, `window all not available for all users`, when
+  `UZI_ANALYTICS_SNAPSHOT_INTERVAL` is `0`; nothing is built then. It is answered
+  before any analytics database work (authentication runs first) and is not a 503.
+- Those five sections on the admin all-users scope with `window=all` and the
+  setting on are answered from the snapshot, only unfiltered and in UTC: a valid `repo`,
+  `harness` or `kind` filter, or a `tz` other than the literal `UTC`, is a 400
+  `all-time view across all users is only available unfiltered in UTC`. Values
+  rejected before any database work keep their own 400 first (`tz=Local` and
+  names over 64 characters are `invalid tz`, a malformed repo UUID is
+  `invalid repo`). Timezone names and repos that pass that syntax check are not
+  checked against the database on this path, so they get the unfiltered-in-UTC
+  400. For Spend (and Reliability's `breakdown`), `split` and `breakdown` are
+  validated after these checks; a `split` on Reliability, Capacity, Quality or
+  Flow, or a `breakdown` on Capacity, Quality or Flow, is not an allowed
+  parameter there and is rejected first as `invalid split` or `invalid breakdown`. See [All-time view for all users](#all-time-view-for-all-users-snapshot).
 - Repeated and empty parameters are invalid (`invalid <name>`). An unknown
   parameter is a 400 `unknown parameter`. A query string that does not parse
   (a bad percent-encoding or a `;`) is a 400 `invalid query`; it is never
@@ -88,6 +101,9 @@ bill. Capacity reports no dollars.
   analytics database work. Authentication runs earlier (bearer and cookie
   auth may read or update token metadata), so a busy request is not free of
   database access overall.
+- A stored admin all-users `window=all` request takes no admission slot, except
+  Capacity, which takes one for its live gauges (see
+  [All-time view for all users](#all-time-view-for-all-users-snapshot)).
 - An admitted request has an 8 second budget, enforced by a request deadline
   and `SET LOCAL statement_timeout = '8s'`. Hitting it also answers 503 with
   `Retry-After: 1`. Other database failures are a plain 500 with no detail.
@@ -165,9 +181,9 @@ own time bases; see [Quality analytics](quality-analytics.md#response-shape).
   A run with no repo is `no_repo`.
 - On the **admin routes** every repo in the result shows its id and path. With
   `user=<uuid>` that includes a repo the selected user's run references but
-  that is on someone else's connection. The `repo` filter and the repo options
-  stay limited to the selected user's own connections, so an admin can see such
-  a repo but not filter by it.
+  that is on someone else's connection. The `repo` filter stays limited to the
+  selected user's own connections, and the repo options to those of them with a
+  run by that user, so an admin can see such a repo but not filter by it.
 - Which of the two applies comes from the route that was mounted, never from a
   query parameter.
 
@@ -223,7 +239,25 @@ Other measures:
   non-chat runs. It is a recorded ratio, not proven savings. Null with
   `no_input_tokens` when the denominator is zero.
 - `top_runs` are the ten most expensive current-window runs, most expensive
-  first. Each carries its own usage status and the same repo masking as above.
+  first. Each carries its own usage status and the same repo masking as above,
+  plus three nullable identity fields:
+  - `issue_iid`: the run's issue number, falling back to the issue a task
+    continued. For a linked external tracker it is the internal number: build
+    links through the issue key and URL contract, not from this field.
+  - `issue_title`: the title stored on the run when it was created (an issue
+    title, or a job's title), untruncated and unsanitized: render it as plain
+    text. A stored empty title is `""`.
+  - `mr_iid`: the run's PR/MR number, else, for a `ci_fix` run, the PR it was
+    created for.
+
+  | Entry | `issue_iid` | `issue_title` | `mr_iid` |
+  |---|---|---|---|
+  | revealed repo | set when recorded | set | set when recorded |
+  | `no_repo` (e.g. a job) | null | set | null |
+  | `inaccessible_repo` | null | null | null |
+
+  A null on a revealed repo means nothing is recorded (an unbound CI fix has
+  no PR), not that it is withheld. Admin responses are never masked.
 - Breakdown `elapsed_p50_seconds` and `elapsed_p90_seconds` cover finished runs
   and measure `finished_at` (else the last status time) minus creation, so they
   include time spent queued or waiting for approval. Other is computed from its
@@ -242,9 +276,10 @@ finished work fails, why, and where. It takes `window`, `tz`, `repo`,
 calendar envelope as Spend (`scope`, `generated_at`, `window`, `timezone`,
 `from`, `to`, `previous_from`, `previous_to`, `history_start`,
 `bucket_width_days`, `buckets`, `rolling`, `selected_user`), so
-[Calendar](#calendar) applies unchanged. The admin all-users scope has no
-`window=all` here either (400 `window all not available for all users`, as
-for Spend).
+[Calendar](#calendar) applies unchanged. The admin all-users scope never computes
+`window=all` live. It is served from the [all-time snapshot](#all-time-view-for-all-users-snapshot)
+(one stored document per `breakdown`, unfiltered, UTC), and is a 400 `window all not
+available for all users` when `UZI_ANALYTICS_SNAPSHOT_INTERVAL` is `0`.
 
 - **Cohort.** Runs are chosen by **creation time**, like Spend: a run belongs
   to the window its `created_at` falls in, whenever it finished. Only delivery
@@ -309,20 +344,23 @@ for Spend).
 - **One snapshot.** The cohort and the latest-failure statements run in the
   same `REPEATABLE READ` transaction, so the whole response describes one
   database state. Admission is one request per caller for the `reliability`
-  section, as described in [Admission and timeouts](#admission-and-timeouts).
+  section, as described in [Admission and timeouts](#admission-and-timeouts). A
+  stored admin all-users all-time request takes no slot (see
+  [All-time view for all users](#all-time-view-for-all-users-snapshot)).
 
 ## Options
 
-`/options` returns the repos you can filter by, the users an admin can select
-(admin only), and the allowed windows, kinds, harnesses, splits and breakdowns.
+`/options` returns the repos in the scope that have at least one run (any
+time, any kind), the users an admin can select (admin only), and the allowed windows, kinds, harnesses, splits and breakdowns.
 On the owner route `users` is null with reason `not_applicable`.
 
 - Each list is capped at 200 and ordered by path (repos) or email (users);
-  `truncated` is true when more exist. A valid repo that was cut off is still
-  accepted as a filter.
-- It reads no usage and no history start, so it is cheap.
+  `truncated` is true when more exist. The repo filter accepts any repo the
+  scope can see, including one cut off the list and one with no runs.
+- It reads run existence only (no usage, no history start), and `window` does
+  not narrow the repo list.
 - Admin `user=<uuid>` narrows the repo list to that user's connections and
-  echoes `selected_user`. The Spend and Reliability responses carry the same `selected_user`
+  that user's runs, and echoes `selected_user`. The Spend and Reliability responses carry the same `selected_user`
   (`all` or the user id; the caller's id on the owner route).
 
 ## Capacity
@@ -332,9 +370,11 @@ On the owner route `users` is null with reason `not_applicable`.
 now. It takes `window`, `tz`, `repo`, `harness`, `kind` and, on the admin route,
 `user`, with the same validation and errors as Spend. It takes no `split` or
 `breakdown`. Authorization, the owner and admin scopes, admission (its own
-`capacity` slot) and the 8 second budget are as above, and `window=all` on the
-admin all-users scope is the same 400 `window all not available for all users`.
-The 8 second budget covers the database snapshot only: the Codex vault
+`capacity` slot) and the 8 second budget are as above. `window=all` on the
+admin all-users scope is served from the [all-time snapshot](#all-time-view-for-all-users-snapshot)
+with live provider gauges (see [Provider gauges](#provider-gauges)), and is a 400
+`window all not available for all users` when `UZI_ANALYTICS_SNAPSHOT_INTERVAL`
+is `0`. The 8 second budget covers the database snapshot only: the Codex vault
 observation runs after it (see [Provider gauges](#provider-gauges)). The
 response carries the same calendar envelope as Spend: `previous_from` and
 `previous_to` are present for `7d`, `30d` and `90d` and absent for `window=all`,
@@ -453,13 +493,23 @@ raw provider identifiers or poll-error text.
   a step that does not honour cancellation can still finish after it). If a state is contended, fails to read or
   the budget runs out, the Codex gauge is `unavailable` with reason `vault_status_unavailable`
   and occupancy is kept. This reason appears on the admin routes only.
+- **On the all-time snapshot** the gauges are not stored. Serving a stored
+  Capacity document runs this same live gauge path: the stored gauge rows are
+  read in a fresh analytics snapshot under the 8 second budget, then the Codex
+  vault observation runs under the 2 second admin budget through `TryStatus`,
+  and the request takes an analytics admission slot (when busy: 503 `analytics
+  busy, retry shortly` with `Retry-After: 1`). Statuses are judged at the
+  request's clock, so staleness is current, and errors are the live route's: an
+  ordinary gauge error marks that gauge unavailable, a timeout is a 503 with
+  `Retry-After: 1`, any other fatal error is a 500. Every other Capacity field,
+  `gauges` aside, is the stored document byte-for-byte as built.
 
 ## Flow
 
 `GET /api/analytics/flow` (owner) and `GET /api/admin/analytics/flow` (admin
 read group) answer where work is waiting now, how much finished over time and
 where delay shows up in a creation cohort. Routes, authorization, parameters,
-errors, admission, the snapshot and the [Calendar](#calendar) are the same as
+errors, admission, the all-time snapshot and the [Calendar](#calendar) are the same as
 for Spend, with the differences below. Flow has no `split` or `breakdown`, no
 previous-period figures and no cost figures (the shared envelope still carries
 `previous_from` and `previous_to` for bounded windows). The response is the shared envelope, then:
@@ -495,7 +545,9 @@ never null.
   Each has `count`, `oldest_status_since` and `oldest_age_seconds` (null when
   the count is 0; the age is measured to `generated_at` and never negative),
   and `total` sums them. An old run still awaiting approval counts here, not in
-  the window.
+  the window. On the [all-time snapshot](#all-time-view-for-all-users-snapshot)
+  the block is frozen with the rest of the stored document: counts and oldest
+  ages reflect `generated_at`, and no live query runs.
 - **`activity.created`** has `total` and a count per bucket. **`activity.finished`**
   has `total` and a per-bucket count by outcome class (`completed`, `cancelled`,
   `plan_rejected`, `base_diverged`, `failed`, and their `total`), the same
@@ -718,6 +770,171 @@ through an index and never reads the run message log. No index was added for
 Flow. The measurement write-up is in
 [prds/done/4729-scoped-run-flow-api.md](../prds/done/4729-scoped-run-flow-api.md).
 
+## All-time view for all users (snapshot)
+
+Admin all-users `window=all` is too slow to compute inside the 8 second request
+budget (see [Spend performance limit](#spend-performance-limit)), so the server
+builds it in the background and the request only reads the stored result. It
+covers Spend, Reliability, Capacity, Quality and Flow, and is controlled by
+`UZI_ANALYTICS_SNAPSHOT_INTERVAL` (a Go duration, default `4h`; see
+[configuration](configuration.md#server-api)).
+
+- **Setting.** `0` turns the feature off: Options stops listing `all` for the
+  admin all-users scope, all five sections answer 400 `window all not available
+  for all users` and nothing is built. Any other value must be a Go duration of at least `1h`; a set-but-empty,
+  whitespace-only, malformed, negative or nonzero value below `1h` aborts boot
+  with `UZI_ANALYTICS_SNAPSHOT_INTERVAL must be 0 (off) or a Go duration of at
+  least 1h`. There is no upper bound, and `24h` is the documented way to build
+  about once a day (builds are not anchored to a time of day). Compose forwards
+  the variable with unset-only expansion: unset gives `4h`, while set-but-empty
+  reaches the API and fails boot.
+- **What is stored.** For the admin all-users scope (`user` omitted or
+  `user=all`), `window=all`, `tz=UTC` (an absent `tz` is UTC) and no `repo`,
+  `harness` or `kind` filter, 33 variants in five sections. Spend stores every
+  `split` and `breakdown` valid there: `split` in `usage_model`, `harness`,
+  `repo`, `kind`, `user` times `breakdown` in `primary_model`, `harness`,
+  `repo`, `kind`, `user`, 25 variants. Reliability stores one per `breakdown`
+  (`primary_model`, `harness`, `repo`, `kind`, `user`), 5 variants. Capacity,
+  Quality and Flow store one each. Each is the exact document the live builder
+  returns at build time. The variants of one section generation share one
+  `generated_at` and one database snapshot; sections are separate snapshots,
+  each with its own `generated_at`. A request with a filter or another timezone
+  is a 400, see [Parameters and errors](#parameters-and-errors).
+- **Serving.** Authentication and the admin check run first, and the request
+  never computes the view live. The response is the stored document's original
+  fields byte-for-byte as built, plus `snapshot`:
+  `{"generated_at": ..., "stale": ...}`. `snapshot.generated_at` is the
+  generation's captured time and equals the document's own `generated_at`.
+  `stale` is true when the snapshot's age is strictly greater than twice the
+  interval. The response carries `Cache-Control: private, no-store` and
+  `X-Content-Type-Options: nosniff`. A stored request takes no analytics
+  admission slot, except Capacity (below).
+- **Frozen values.** The whole document is frozen at `generated_at`. Flow
+  `waiting_now` counts and oldest ages reflect `generated_at`, with no live
+  query, and Quality `cross_check.pending` likewise.
+- **Capacity gauges.** `gauges.anthropic` and `gauges.codex` are not stored;
+  serving Capacity runs the live gauge path, see [Provider gauges](#provider-gauges).
+- **Pending.** With no published snapshot for the section (a fresh install,
+  before its first build, or after a deletion) the answer is 503 `analytics
+  snapshot pending, retry later` with `Retry-After: 60`. A read that times out
+  is a 503 with `Retry-After: 1`, as on the live path.
+- **Building.** A sweeper pass, registered before the usage-fold pass, does no
+  database work and only starts the background check; at most one pass runs per
+  replica at a time, so at most one snapshot build session is open per api
+  process. A pass works the sections in order from a rotating start under one
+  shared 10 minute budget, and is cancelled on shutdown. A section builds only
+  when a variant is missing or its oldest stored variant is at least one
+  interval old. A cross-replica session advisory lock lets one replica build at
+  a time. The lock is held on one dedicated database session, so it needs
+  session-level connections: behind a transaction-mode pooler (such as
+  PgBouncer in transaction mode) it does not hold, and two replicas can build at
+  once. Failure state and backoff are per section and shared across replicas
+  through the database, in a per-section table:
+  - A failed section build publishes nothing for that section and backs off
+    only that section, 5 minutes doubling to 1 hour. If recording the failure
+    itself fails, only the local delay applies. A failed or timed-out build
+    keeps the previous set.
+  - A successful publish upserts the section's failure row, resetting failures
+    to 0 and advancing its publish revision, rather than deleting it. A failed
+    build attempt records its failure only if the stored revision still matches
+    the one the attempt read, so a publish by an up-to-date replica since that
+    read skips it (during a rolling upgrade an older replica's publish may not
+    advance the revision; see below).
+    A stale failure from an older attempt (after another replica published) is
+    skipped, so it does not delay rebuilds or keep admin all-time reads
+    pending. A skipped write is logged at Info and adds no local backoff.
+    Failures of the pre-open status read or of opening the session are
+    recorded unfenced.
+  - A deletion that races a build discards it, and the retry waits 1 minute
+    doubling to 1 hour.
+  - If another replica holds the lock, that section checks again after a
+    minute and later sections still try.
+  - If the commit acknowledgement is lost, the outcome is unresolved. That is
+    not a failure: the section retries after 1 minute doubling to 1 hour and
+    re-reads its stored status, rebuilding only if the set is missing or due.
+  - None of these back off the other sections. A later due section still builds
+    in the same pass while the shared budget has time left. A section cut off
+    because an earlier section used the budget is not counted as a failure and
+    the next pass starts with it, but only when an earlier section in the same
+    pass began building. Otherwise (no earlier section of the pass began
+    building) the timeout is a recorded failure. A publish cut off by the budget
+    is never treated as budget spent: it is a recorded failure (nothing was
+    published), except an interrupted commit, which is the unresolved outcome
+    above.
+- **Publication.** One transaction replaces a section's whole set. The failure
+  model is an API process or connection failure while PostgreSQL survives
+  (disconnects observed in operation): a single-statement reader sees a
+  complete old or new set of a section, never a mix; a crash aborts the open
+  transaction and ends the session lock; and a restarted process rediscovers
+  its state from the database. Database crash or power-loss durability is not
+  claimed.
+- **After an upgrade.** If an upgrade changes a stored document, the previous
+  generation keeps being served until a build publishes successfully. It can
+  stay visible longer than one interval when builds fail or back off.
+- **During a rolling upgrade.** Old replicas never read the publish revision,
+  and what they do depends on the version.
+  - A released version (rc.31 or earlier) answers 400 for the four new
+    sections, does not back off on a new replica's failures (extra build
+    attempts, never wrong data) and publishes only Spend. Its successful Spend
+    publish does restore a pending response or replace a stale document
+    (serving reads the document, and the scheduler checks freshness before
+    any backoff). It never reads or writes the section state table. Its Spend publish does not advance the
+    revision, so a new replica's attempt that spans an old Spend publish still
+    matches its fence and can write a stale Spend failure. Its publish also
+    never clears a new replica's Spend failure row, which then waits for a
+    successful publish by a new replica.
+  - A build that contains the four new sections but not the revision fence
+    deletes the section row on every publish, for all five sections. That can
+    erase a nonzero revision, so a revision can be reset and reused, and a new
+    replica's attempt can match a reused revision and write a stale failure.
+    Such a build reads its backoff from the same section row, so it also
+    backs off on that stale failure.
+
+  In both cases the impact is the same as before the fence: a stale row
+  delays rebuilds of that section (new replicas' own rebuilds, and for a
+  build with the four new sections, its rebuilds too) by its backoff, capped
+  at 1 hour from the last failure. The risk ends once every old publisher has stopped and every
+  attempt spanning the roll has finished. A rollback followed by a re-roll
+  (migration Down then Up) also resets revisions to 0, the same accepted
+  class.
+- **Deletion.** Deleting a user or a repo (a run goes with its repo, and deleting
+  a forge connection cascades to its repos) removes every stored snapshot
+  document of all five sections in the same transaction, through deferred
+  triggers at commit, and advances an invalidation counter. A section
+  generation whose database snapshot predates the deletion publishes nothing;
+  one whose snapshot starts after it publishes fresh data. If the deletion
+  commits first, the publish is refused; if a publish holds the state row
+  first, a `READ COMMITTED` delete clears the newly published documents at its
+  commit. This holds whatever the setting is: with it at `0`, a deletion
+  still clears an old generation, so re-enabling cannot expose it. A read already
+  in flight may return the prior document. Only deletions invalidate: renaming a
+  repo or changing a user's email shows in the snapshot from the next build.
+- **For maintainers.** The lock order is source rows, then the state row (at
+  commit), then the snapshot documents. That order holds for row deletes through
+  the deferred triggers; it is not claimed for `TRUNCATE` (its trigger fires
+  immediately), for an explicit `SET CONSTRAINTS ... IMMEDIATE`, or for any
+  future deferred trigger that takes locks of its own. A `REPEATABLE READ` or
+  `SERIALIZABLE` user or repo delete fails closed with SQLSTATE `40001` only
+  when such a state-row write committed after its snapshot, and must be
+  retried when it returns `40001`. The analytics-specific causes of `40001` for such a deleter are a publish, another users
+  or repos delete or a `TRUNCATE`, and, during a mixed-version roll, an old
+  replica's failure record committed on the state row after its snapshot (the
+  app's own deletes run `READ COMMITTED`).
+  The invalidation counter moves once per deleting transaction (a marker on the
+  state row stops later firings from updating it again, so a large cascade does
+  not cost one update per row; every firing still clears the documents). The
+  trigger function pins its `search_path` with `pg_temp` last, so a session
+  cannot shadow the state or document tables with temporary tables.
+
+Code: `api/internal/handler/analytics_precomputed.go` (serving, builder),
+`api/internal/handler/analytics_capacity.go` (Capacity gauges),
+`api/internal/analyticsprecompute/scheduler.go` (scheduler),
+`api/internal/store/analytics_precomputed.go` and migrations
+`00559_analytics_precomputed_docs.sql` (storage, triggers, lock) and
+`00565_analytics_precomputed_section_failures.sql` (per-section failure state) and
+`00568_analytics_precomputed_section_revision.sql` (publish revision fencing
+failure writes).
+
 ## Spend performance limit
 
 Measured on a synthetic 120,000-run seed (845,988 usage legs, 200 owners with
@@ -730,16 +947,29 @@ about 20%: owner `30d` about 0.29 s, owner `90d` about 0.51 s):
 | Owner `30d` | about 0.25 s |
 | Owner `90d` | about 0.43 s |
 | Admin all-users `30d` | about 1.3 s |
-| Admin all-users `window=all` (measured, not offered) | about 10 s |
+| Admin all-users `window=all` (measured live; the live path does not compute it) | about 10 s |
 
-**Decision:** admin all-users `window=all` is not offered. Options does not
-list `all` for that scope, and Spend and Reliability answer 400 `window all not
-available for all users` before any analytics database work (authentication runs first). The measured 10 s is over the 8 second
-budget, so the request would otherwise have been a 503. All-time stays
-available for the owner route and for admin `user=<uuid>`; owner `all` Spend
+**Decision:** the live path never computes admin all-users `window=all`. The
+measured 10 s is over the 8 second budget, so a live request would have been a
+503. Per-run, per-model totals for finished runs now exist (#4700) and make
+admin all-users `7d`, `30d` and `90d` about 36 to 43% faster on the same seed once the backfill is complete (with nothing stored they were up to about 4 to 5% slower). All-time still misses the 8 second
+budget in the steady state, even with every run stored, because the cost is in building the Spend document over every
+run, not in reading the totals. Spend, Reliability, Capacity, Quality and Flow are
+therefore served from a precomputed snapshot (Spend: owner decision, 2026-11-27,
+#4771; the other four sections follow in #4837; see
+[All-time view for all users](#all-time-view-for-all-users-snapshot) and
+[ADR-4700](../adr/4700-run-usage-model-folds.md)), and with
+`UZI_ANALYTICS_SNAPSHOT_INTERVAL` at `0` all five answer 400 `window all not
+available for all users` before any analytics database work (authentication
+runs first). Only Spend's live time was measured above. Quality's all-users
+all-time scope was measured at statement level only (about 2.2 s median on one
+seed, see [Quality analytics](quality-analytics.md#performance-limit)); the
+Reliability, Capacity and Flow sections record no all-users all-time figure, and
+none of the four was measured end to end as a request. All-time stays
+available live for the owner route and for admin `user=<uuid>`; owner `all` Spend
 measured about 1.8 s (statement-level median, custom plan) on the same seed, and
-end-to-end request latency was not measured. Admin all-users all-time is deferred to a follow-up that adds per-run
-totals for finished runs (owner decision at landing).
+end-to-end request latency was not measured. The build time of the snapshot is
+reported in the PR for #4771 for Spend and in the PR for #4837 per section; it is not measured in this page.
 
 **Reliability.** Measured on the same seed generator (120,000 runs, 846,668
 usage legs, 200 owners, 1,250 repos; the #4685 re-seed, not byte-identical to

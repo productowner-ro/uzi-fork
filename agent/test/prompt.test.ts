@@ -56,7 +56,7 @@ import type {
 } from "../src/protocol.js";
 
 describe("Docker scratch resume prompts", () => {
-  const note = "Docker containers and volumes from before the pause may be gone. Recreate your Docker fixtures before relying on them.";
+  const note = "Docker containers and volumes from before the pause may be gone. Recreate your Docker fixtures before relying on them. A registry login (`docker login`) made before the pause may also be gone: if a pull or build is refused for authentication, log in again.";
   const base = { branch: "b", subagentNames: ["coder"], first: true, iteration: 1 };
 
   it("omits the note for absent and false flags", () => {
@@ -1419,6 +1419,41 @@ describe("lead Go build-cache cleanup rule (issue #4346)", () => {
   }
   it("the subagent prohibition is total and rides the subagent runtime append", () => {
     assert.ok(flat(WORKER_RUNTIME_APPEND).includes(SUBAGENT_GO_CLEAN_RULE));
+  });
+});
+
+// Self-improve: cold Go module cache. Advisory guidance carried by the lead guardrail prefix
+// and WORKER_RUNTIME_APPEND; it must never teach a prefetch step.
+describe("Go module fetch rule (cold module cache)", () => {
+  const flat = (s: string): string => s.replace(/\s+/g, " ");
+  const RULE =
+    "During implementation or validation, give a required Go build, test, vet or lint command enough time for a cold module cache and a possible toolchain download, within the harness limits and remaining turn budget. Run no Go command just to warm the cache, and report a fetch failure or timeout without skipping, weakening or claiming success for a required check. If you need dependency source during that work, locate it with `go list -m -f '{{.Dir}}' <module>` and read that directory through the permitted shell; an empty or failed lookup does not establish that the source is missing.";
+  const PHRASES = [
+    "Run no Go command just to warm the cache",
+    "report a fetch failure or timeout without skipping, weakening or claiming success for a required check",
+    "`go list -m -f '{{.Dir}}' <module>`",
+  ];
+  const check = (text: string): void => {
+    const t = flat(text);
+    assert.ok(t.includes(RULE), "carries the full rule");
+    for (const phrase of PHRASES) assert.ok(t.includes(phrase), `missing ${JSON.stringify(phrase)}`);
+    assert.ok(!t.includes("go mod download"), "must not teach a prefetch step");
+  };
+  const cases = [
+    ["builtin lead, claude", undefined, { harness: "claude" }],
+    ["customized lead, claude", "custom lead prompt", { harness: "claude" }],
+    ["builtin lead, claude guarded", undefined, { harness: "claude", guardedCommand: { unavailable: [] } }],
+    ["builtin lead, codex", undefined, { harness: "codex" }],
+    ["customized lead, codex", "custom lead prompt", { harness: "codex" }],
+    ["builtin lead, seeded", undefined, { harness: "claude", seeded: true }],
+  ] as const;
+  for (const [label, body, opts] of cases) {
+    it(`${label}: the composed system prompt carries the module fetch rule`, () => {
+      check(buildLeadSystemPrompt(body, opts).append);
+    });
+  }
+  it("WORKER_RUNTIME_APPEND carries the module fetch rule", () => {
+    check(WORKER_RUNTIME_APPEND);
   });
 });
 

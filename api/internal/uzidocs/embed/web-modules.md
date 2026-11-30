@@ -18,7 +18,8 @@ Read this before enabling anything.
 - **Enabling a module is your trust decision.** Configuration is deployment-only; there is no UI or API to add one. Deploy only modules you trust, and pin each module image by digest.
 - **Module files are public to anyone who can reach the web tier.** `/modules.json` and every file under `/modules/<id>/` need no authentication, including the id, label, version and `adminOnly` flag of admin-only modules. `adminOnly` hides the nav entry and gates the route in the UI only; the API still authorizes every call. Keep secrets and personal or confidential material out of a module and out of the list.
 - **The CSP is unchanged.** Modules are served same-origin, so `script-src 'self'` stays as it is and no module origin is allowlisted.
-- **No api involvement.** The list and the module files are served by the web nginx. There is no new api endpoint, privilege or credential, and no new trust boundary beyond the module you chose to trust.
+- **Module discovery and asset serving have no api involvement.** The list and the module files are served by the web nginx, with no api call, privilege or credential.
+- **The api dedicated to modules is per-user storage.** A module can keep one small JSON document per module id in the signed-in user's own account (see [Per-user storage](#per-user-storage)). The module id is a storage namespace, not a permission boundary: any module or page script can read and write any valid id for that user. Use it for preferences, not secrets. It does not limit a module: it still has the signed-in user's full authority over every other API. It is separate from the public module files above, which need no authentication.
 - **Module code is not integrity-checked in the browser** (no SRI). Provenance comes from pinning the module image by digest.
 
 ## The module list
@@ -31,16 +32,17 @@ Each entry has these fields.
 | `version` | Required, a string (quote it: `1.0` is a number in YAML). Shown to admins in error cards; it is not part of any URL and does no cache busting. |
 | `page` | Required. The expose name the module's build exposes (the example uses `./Page`; a leading `./` is optional). Rendered at `/m/<id>/*`. |
 | `label` | Required. 1 to 40 characters. Control and invisible formatting characters are refused in `label`, `version` and `page`. |
-| `icon` | Required. One of `activity`, `board`, `book`, `bot`, `bug`, `chat`, `clock`, `factory`, `file-text`, `gear`, `git`, `home`, `key`, `package`, `scale`, `search`, `server`, `shield`, `skill`, `terminal`. |
-| `navGroup` | Required. `work` or `factory` appends the entry to that existing sidebar section; `modules` puts it in a new "Modules" section after Factory (shown only when it has an entry). |
+| `icon` | Required. One of `activity`, `board`, `book`, `bot`, `bug`, `chart-line`, `chat`, `clock`, `factory`, `file-text`, `gear`, `git`, `home`, `key`, `package`, `scale`, `search`, `server`, `shield`, `skill`, `terminal`. |
+| `navGroup` | Required. `work` or `factory` appends the entry to that existing sidebar section; `modules` puts it in a new section after Factory (shown only when it has an entry), headed "Modules" unless the entry sets `navSection`. |
+| `navSection` | Optional. The sidebar heading for a `navGroup: modules` entry; refused on a `work` or `factory` entry. A string, 1 to 24 characters (Unicode code points) after surrounding whitespace is trimmed; control and invisible formatting characters in the raw value are refused, as for `label`. The trimmed value is both the heading and the grouping key, so `Tools` and `Tools ` share one section. Entries with the same heading share one section, in list order; sections appear in order of their first entry, after Factory and before the unlabelled bottom cluster. Absent and an explicit `Modules` both mean the default "Modules" section. The command-menu hint shows the heading. `/modules.json` carries `navSection` (trimmed) only when set, so a list without it is byte-identical to before. A heading may reuse a built-in name such as "Work"; it is still a separate section. |
 | `adminOnly` | Optional boolean, default `false`. Hides the nav and command-menu entries from non-admins and puts the route behind the admin gate. Presentation only. |
 | `upstream` | Required in chart values and in the generator input; never appears in `/modules.json`. `[http://]HOST:PORT`: `HOST` is a strict IPv4 address or a lowercase DNS-1123 name, `PORT` is 1 to 65535, nothing else (no path, query, userinfo or other scheme). |
 
 In the chart only, a dotless `HOST` (a Service name such as `example-module`) expands to `<host>.<release namespace>.svc.cluster.local`. The compose generator does not expand: Docker resolves a service name as it is.
 
-A bad list never deploys: the chart fails the render, and the generator exits non-zero and writes nothing; a per-entry error names `modules[<index>]` and the field. Unknown input fields are ignored and never published.
+A bad list never deploys: the chart fails the render, and the generator exits non-zero and writes nothing; a per-entry error names `modules[<index>]` and the field. The generator reports the same `navSection` messages as the chart, plus `navSection is not valid UTF-8 text`. Unknown input fields are ignored and never published.
 
-The browser re-validates `/modules.json` because the file can be hand-edited: it skips an entry with an invalid id, a missing required field, a bad label, icon or `adminOnly`, a `label`, `version` or `page` containing control or invisible characters, or a duplicate id (the first valid entry wins), and maps an unknown `navGroup` to `modules`. Each skip logs one `console.error` naming the entry. A file that is not a JSON array means no modules.
+The browser re-validates `/modules.json` because the file can be hand-edited: it skips an entry with an invalid id, a missing required field, a bad label, icon or `adminOnly`, a `label`, `version` or `page` containing control or invisible characters, or a duplicate id (the first valid entry wins), and maps an unknown `navGroup` to `modules`. Each skip logs one `console.error` naming the entry. An invalid `navSection` does not skip the entry: the value is dropped with one `console.error` and the entry falls back to the default "Modules" section. `navSection` is ignored on a `work` or `factory` entry, and an entry with an unknown `navGroup` keeps its warning and lands under "Modules" even with a valid `navSection`. A file that is not a JSON array means no modules.
 
 ## Enable modules with the Helm chart
 
@@ -57,6 +59,7 @@ web:
       label: Example
       icon: package
       navGroup: modules
+      navSection: Tools      # optional sidebar heading; omit for "Modules"
       adminOnly: false
       upstream: example-module:8080
 ```
@@ -64,7 +67,7 @@ web:
 - **`web.nginx.resolver` is required whenever `web.modules` is non-empty.** The chart fails the render without it. nginx resolves each module upstream per request, which needs a resolver. This is the same value `web.nginx.dynamicResolution` uses for the api upstream; you do not need to turn `dynamicResolution` on, and enabling modules does not change how the api upstream resolves.
 - The module itself is your own Deployment and Service, serving its build at `/modules/<id>/`. The chart does not create it.
 - The list and the nginx locations are rendered into the web ConfigMap and mounted into each web pod as individual files (`subPath`), so a pod's files always match what its own nginx loaded at start. A change to the list rolls the web pods through the `checksum/nginx` annotation. While that rollout is mixed, different pods can serve different generations of the list; a page load may see either until it completes.
-- Chart render failures name `web.modules[<index>]` and the rule that failed: malformed or duplicate `id`, a missing required field, a `label` outside 1 to 40 characters, an unknown `icon` or `navGroup`, a non-boolean `adminOnly`, an invalid `upstream`, or modules set without `web.nginx.resolver`.
+- Chart render failures name `web.modules[<index>]` and the rule that failed: malformed or duplicate `id`, a missing required field, a `label` outside 1 to 40 characters, an unknown `icon` or `navGroup`, an invalid `navSection` (`navSection must be a string`, `navSection contains control or invisible formatting characters`, `navSection must be 1 to 24 characters after trimming whitespace`) or one on a `work` or `factory` entry (`navSection is only valid with navGroup modules`), a non-boolean `adminOnly`, an invalid `upstream`, or modules set without `web.nginx.resolver`.
 
 ## Enable modules with compose
 
@@ -124,6 +127,41 @@ The host contains these failures to the module's own page: a load failure (netwo
 - Errors in a module's own async code outside React rendering. They surface as console errors and unhandled rejections.
 - Global CSS a module injects, a module blocking the main thread, or deliberate misuse of page authority. A trusted module scopes its CSS.
 - Module code that runs before the compatibility check. The check runs after the page is loaded, so it prevents rendering, not execution of the module's top-level code.
+
+## Per-user storage
+
+A signed-in user can keep one small JSON document per module id. Modules reach it through `sdk.api.request`, which already sends the session cookie and the CSRF header (see [web-modules-dev.md](./web-modules-dev.md)). No CLI command uses these routes.
+
+Routes: `GET`, `PUT` and `DELETE /api/modules/{module_id}/user-data`.
+
+- **Cookie session only.** A Bearer CLI token gets 401. `PUT` and `DELETE` also need the CSRF header.
+- **Module id.** It must match the manifest rule `^[a-z][a-z0-9-]{0,31}$`, else 400 `invalid module`. The api does not check that the module is configured, so a document can exist for an id that is not in the list.
+- **No caching.** Every api response on these paths carries `Cache-Control: no-store`.
+- **Own documents only.** A user sees only their own documents; there is no admin or cross-user route.
+- **Backups.** A full-database operator backup (a full `pg_dump`, or the chart's database backups when enabled; they are off by default) includes these documents.
+
+| Call | Request | Success | Other outcomes |
+|---|---|---|---|
+| `GET` | none | 200 `{"data": <value>\|null, "revision": "<string>"\|null}` | none stored: `data` and `revision` are `null` |
+| `PUT` | `{"data": <any JSON except null>, "expected_revision": <string\|null>}` | 200 `{"revision": "<r>"}` | 409 `{"revision": <current or null>}` on a stale or unknown revision, nothing changes; 409 `too many module documents`; 413; 400 |
+| `DELETE` | `?expected_revision=<r>` (required) | 204 | 400 when the parameter is absent; 409 with the current revision when it is present but empty or stale |
+
+A revision conflict (`409`) reports the revision observed while preparing the response, or `null` if no document was observed. After a failed conditional write, a concurrent change can make that revision differ from the one the write checked. Re-read the document before retrying.
+
+`PUT` rules:
+
+- Both keys are required, with exactly these names, and no others are allowed. A `null` `expected_revision` means create: no document may exist.
+- **Limits.** At most 32 documents per user: a new id past that gets 409 `too many module documents`, while existing ids stay updatable. The whole request body, wrapper included, may be at most 64 KiB, else 413.
+- **400** for malformed, missing or extra fields; values PostgreSQL cannot store (for example `\u0000`, invalid UTF-8, lone surrogates); numbers outside the finite float64 (JavaScript number) range or nonzero numbers that underflow to zero; and `data` nested deeper than 10,000 levels. Zero-valued numbers (for example `0e-400`, `-0.0`) are stored as `0`. If a key repeats, the last wins.
+- **Round trip.** Values round-trip at value level with `jsonb` normalisation: key order, whitespace and duplicate keys are not preserved. A Go client using `encoding/json` cannot unmarshal a `GET` response whose `data` is 10,000 levels deep, because the wrapper adds a level.
+
+Revisions are opaque strings drawn from one database sequence. Compare them only for equality; there is no ordering promise. A revision is never reused, not even after a delete and re-create, on the same database primary with PostgreSQL's default durability settings (`synchronous_commit` on, `fsync` on, storage that honours flushes). There is no guarantee across a failover, a point-in-time restore, a manual sequence reset or a rollback of the migration that created the storage.
+
+**Unknown outcome.** A 503 `{"error":"outcome unknown"}` means the commit outcome is not known. `GET` and decide again from what you read, which may include other writers' changes. Never write unconditionally, and do not blindly re-create after an uncertain create.
+
+**Data is user-controlled.** Validate it when you read it back. As in the [trust model](#trust-model), the module id is a namespace and not a permission boundary, and modules share the page's authority, so keep secrets out of it.
+
+**What guarantees what.** The api guarantees the 64 KiB streaming cap, the choice between 400 and 413, and `no-store`. The web tier's nginx proxy may answer with its own error page first, for example its own 413 above 1 MiB, before the api runs.
 
 ## Troubleshooting
 

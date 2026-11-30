@@ -1,3 +1,5 @@
+import { decodeEvalGradeInput, EVAL_GRADE_INPUT_LIMIT, EVAL_GRADE_PROVIDER_CAPABILITY, EVAL_GRADE_RESULT_LIMIT } from "./eval-grade-contract.js";
+import type { EvalArtifact } from "./eval-trial.js";
 import {
   validatePolicyHoldRequest, decodePolicyHoldReply, POLICY_HOLD_MAX_BYTES, normalizePolicyPreserveClaim,
   validatePolicyRecoveryVerifiedRequest, decodePolicyRecoveryVerifiedReply, POLICY_RECOVERY_VERIFIED_MAX_BYTES,
@@ -15,7 +17,7 @@ import type { PublicationIntentRequest, PublicationIntentResult } from "./public
 import type { CodexCatalogDefaultBody, LeadConfigReportBody } from "./protocol.js";
 import { decodeCompletionPending, type CompletionPending } from "./completion-pending.js";
 import { CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY } from "./codex/codex-runtime-probe.js";
-import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY, decodeProviderBinding, ProviderBindingError, ProviderLaneUnsupportedError } from "./provider-binding.js";
+import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY, decodeProviderBinding, ProviderBindingError, ProviderLaneUnsupportedError } from "./provider-binding.js";
 import { decodeRunEnvClaim, decodeRunEnvRedactResponse } from "./run-env-claim.js";
 import { SEMANTIC_GATE_ACK_MAX_BYTES, semanticGateAckSchema } from "./semantic-gate-wire.js";
 import { decodeInterruptedCalls, interruptedRegistration, type InterruptedRegistration, type InterruptedCalls } from "./interrupted-calls.js";
@@ -1179,7 +1181,7 @@ function validRefreshOutcome(value: unknown): value is CodexRefreshResponse["out
 
 function validateCodexReleaseResponse(
   raw: unknown,
-  expected: CodexReleaseExpectation,
+  expected: CodexReleaseExpectation | { authMode: "subscription" },
 ): CodexReleaseResponse {
   const body = responseRecord(raw);
   if (expected.authMode === "api_key") {
@@ -1194,7 +1196,8 @@ function validateCodexReleaseResponse(
     return { auth_mode: "api_key", access_token: body.access_token };
   }
 
-  if (!validGeneration(expected.minimumGeneration) || expected.chatgptAccountId.length === 0) {
+  if ("minimumGeneration" in expected &&
+      (!validGeneration(expected.minimumGeneration) || expected.chatgptAccountId.length === 0)) {
     throw codexResponseError();
   }
   if (
@@ -1209,8 +1212,10 @@ function validateCodexReleaseResponse(
     typeof body.access_token !== "string" ||
     body.access_token.length === 0 ||
     !validGeneration(body.generation) ||
-    body.generation < expected.minimumGeneration ||
-    body.chatgpt_account_id !== expected.chatgptAccountId ||
+    typeof body.chatgpt_account_id !== "string" ||
+    body.chatgpt_account_id.length === 0 ||
+    ("minimumGeneration" in expected && (body.generation < expected.minimumGeneration ||
+      body.chatgpt_account_id !== expected.chatgptAccountId)) ||
     body.chatgpt_plan_type !== null
   ) {
     throw codexResponseError();
@@ -1560,8 +1565,10 @@ export class WorkerClient {
   private hasMemoryAuthorityClaimCapability = false;
   /** Whether this registration advertised claude_provider_v1; a provider claim is refused without it. */
   private hasClaudeProviderCapability = false;
+  private hasEvalGradeProviderCapability = false;
   private hasClaudeProviderJudgeCapability = false;
   private hasCodexProviderJudgeCapability = false;
+  private hasCodexProviderCheckerCapability = false;
   private hasClaudeProviderJobCapability = false;
   private hasCodexProviderCapability = false;
   private memoryAuthorityLostLogged = false;
@@ -2158,8 +2165,10 @@ export class WorkerClient {
     this.registeredWorkerId = undefined;
     this.hasExactHoldCapability = false;
     this.hasClaudeProviderCapability = false;
+    this.hasEvalGradeProviderCapability = false;
     this.hasClaudeProviderJudgeCapability = false;
     this.hasCodexProviderJudgeCapability = false;
+    this.hasCodexProviderCheckerCapability = false;
     this.hasClaudeProviderJobCapability = false;
     this.hasCodexProviderCapability = false;
     this.hasBindinglessHoldCapability = false;
@@ -2245,8 +2254,11 @@ export class WorkerClient {
     this.hasBindinglessHoldCapability = originalCapabilities?.includes("recovery_bindingless_closed_v1") ?? false;
     this.hasMemoryAuthorityClaimCapability = originalCapabilities?.includes("worker_memory_authority_claim_v1") ?? false;
     this.hasClaudeProviderCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_CAPABILITY) ?? false;
+    this.hasEvalGradeProviderCapability = originalCapabilities?.includes("eval_grade_v1") === true &&
+      originalCapabilities.includes(EVAL_GRADE_PROVIDER_CAPABILITY);
     this.hasClaudeProviderJudgeCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_JUDGE_CAPABILITY) ?? false;
     this.hasCodexProviderJudgeCapability = originalCapabilities?.includes(CODEX_PROVIDER_JUDGE_CAPABILITY) ?? false;
+    this.hasCodexProviderCheckerCapability = originalCapabilities?.includes(CODEX_PROVIDER_CHECKER_CAPABILITY) ?? false;
     this.hasClaudeProviderJobCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_JOB_CAPABILITY) ?? false;
     this.hasCodexProviderCapability = [CODEX_PROVIDER_CAPABILITY, CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY]
       .every(c => originalCapabilities?.includes(c) ?? false);
@@ -2909,15 +2921,20 @@ export class WorkerClient {
  *  provider, harness and runtime v2), else the lane refuses. A Claude JUDGE claim (PRD #4322 M1a)
  *  additionally needs claude_provider_judge_v1, and a Claude provider JOB claim (PRD #4322 M1b)
  *  claude_provider_job_v1, on this registration; a Codex JUDGE claim (issue #4574)
- *  additionally needs codex_provider_judge_v1. */
+ *  additionally needs codex_provider_judge_v1, and a Codex CROSS-CHECK claim (issue #4574 M2)
+ *  codex_provider_checker_v1. */
   private requireProviderCapability(engine: "claude" | "codex", kind?: string): void {
+    if (kind === "eval_grade" && !this.hasEvalGradeProviderCapability) {
+      throw new ProviderBindingError("eval grade capability not advertised");
+    }
     if (engine === "codex") {
       if (!this.hasCodexProviderCapability) throw new ProviderLaneUnsupportedError();
       if (kind === "judge" && !this.hasCodexProviderJudgeCapability) throw new ProviderBindingError("judge capability not advertised");
+      if ((kind === "cross_check" || kind === "eval_grade") && !this.hasCodexProviderCheckerCapability) throw new ProviderBindingError("checker capability not advertised");
       return;
     }
     if (!this.hasClaudeProviderCapability) throw new ProviderBindingError("capability not advertised");
-    if (kind === "judge" && !this.hasClaudeProviderJudgeCapability) throw new ProviderBindingError("judge capability not advertised");
+    if ((kind === "judge" || kind === "eval_grade") && !this.hasClaudeProviderJudgeCapability) throw new ProviderBindingError("judge capability not advertised");
     if (kind === "job" && !this.hasClaudeProviderJobCapability) throw new ProviderBindingError("job capability not advertised");
   }
 
@@ -4114,6 +4131,75 @@ export class WorkerClient {
       return { ok: false, httpStatus: res.status, reason: "malformed_response" };
     }
     return { ok: true, body: body as HeldPublicationResponse };
+  }
+
+  /** Retry the same frozen upload once on a lost response or server failure. */
+  async fetchEvalGradeInput(runId: string, generation: number, signal: AbortSignal) {
+    const { response, deadline } = await this.evalGradeRequest("GET", runId, generation, signal);
+    return decodeEvalGradeInput(JSON.parse(await readBoundedText(response, EVAL_GRADE_INPUT_LIMIT, true, deadline)));
+  }
+
+  async postEvalGradeResult(runId: string, generation: number, result: string, signal: AbortSignal): Promise<void> {
+    if (Buffer.byteLength(result) > EVAL_GRADE_RESULT_LIMIT) throw new Error("eval grade result exceeds byte limit");
+    const { response } = await this.evalGradeRequest("POST", runId, generation, signal, result);
+    await response.body?.cancel();
+  }
+
+  private async evalGradeRequest(method: "GET" | "POST", runId: string, generation: number, signal: AbortSignal, body?: string) {
+    if (!Number.isSafeInteger(generation) || generation < 1) throw new Error("invalid eval grade generation");
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(this.httpTimeoutMs)]);
+    deadline.throwIfAborted();
+    const route = method === "GET" ? "eval-grade-input" : "eval-grade-result";
+    const endpoint = `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/${route}`;
+    const response = await (this.transport ?? fetch)(this.baseUrl + endpoint, {
+      method, body, redirect: "error", signal: deadline,
+      headers: {
+        Authorization: `Bearer ${this.token}`, "X-Client-Version": this.version,
+        "X-Eval-Claim-Generation": String(generation),
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+    });
+    if (response.status !== (method === "GET" ? 200 : 204)) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new RequestError(method, endpoint, response.status, "");
+    }
+    return { response, deadline };
+  }
+
+  async uploadEvalArtifact(runId: string, generation: number, artifact: EvalArtifact, signal: AbortSignal): Promise<void> {
+    const oversized = "patchSize" in artifact;
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.token}`,
+      "X-Client-Version": this.version,
+      "Content-Type": "application/octet-stream",
+      "X-Eval-Claim-Generation": String(generation),
+      "X-Eval-Patch-Size": String(oversized ? artifact.patchSize : artifact.patch.length),
+      "X-Eval-Pack-Size": String(oversized ? artifact.packSize : artifact.pack.length),
+    };
+    if (oversized) {
+      headers["X-Eval-Outcome"] = "diff_too_large";
+    } else {
+      headers["X-Eval-Base-Sha"] = artifact.base;
+      headers["X-Eval-Head-Sha"] = artifact.head;
+      headers["X-Eval-Tree-Sha"] = artifact.tree;
+      headers["X-Eval-Neutral-Sha"] = artifact.neutral;
+    }
+    const body = oversized ? undefined : Buffer.concat([artifact.patch, artifact.pack]);
+    const url = this.baseUrl + `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/eval-artifact`;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      signal.throwIfAborted();
+      const response = await (this.transport ?? fetch)(url, {
+        method: "POST", headers, body: body as RequestInit["body"], redirect: "error",
+        signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+      }).catch(error => {
+        if (attempt !== 0 || signal.aborted) throw error;
+        return undefined;
+      });
+      if (!response) continue;
+      await response.body?.cancel().catch(() => undefined);
+      if (response.ok) return;
+      if (response.status < 500 || attempt !== 0) throw new Error(`eval artifact HTTP ${response.status}`);
+    }
   }
 
   /**
@@ -5987,6 +6073,18 @@ export class WorkerClient {
     return validateCodexReleaseResponse(raw, expected);
   }
 
+  /** The grade claim pins the auth mode and carries only release authority. The API
+   * verifies the bound account and generation before releasing its current credentials. */
+  async releaseEvalGradeCodex(runId: string, capability: string, authMode: "api_key" | "subscription",
+    signal: AbortSignal): Promise<CodexReleaseResponse> {
+    if (!capability) throw new CodexRequestFailure("local");
+    const raw = await this.postCodexJSON(
+      `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/codex/release`,
+      { capability }, signal, "grade-release",
+    );
+    return validateCodexReleaseResponse(raw, authMode === "subscription" ? { authMode: "subscription" } : { authMode: "api_key" });
+  }
+
   /** Run the coordinated subscription refresh and release the freshly-committed auth
    *  token (POST /worker/runs/:id/codex/refresh). `req.operation_id` MUST be generated ONCE
    *  per logical refresh and RETAINED by the caller across retries: on an HTTP timeout or a
@@ -6055,7 +6153,7 @@ export class WorkerClient {
     return text ? JSON.parse(text) : undefined;
   }
 
-  private async postCodexJSON(path: string, body: unknown, signal?: AbortSignal, errorPolicy?: "release"): Promise<unknown> {
+  private async postCodexJSON(path: string, body: unknown, signal?: AbortSignal, errorPolicy?: "release" | "grade-release"): Promise<unknown> {
     let serialized: string | undefined;
     try { serialized = JSON.stringify(body); } catch { throw new CodexRequestFailure("local"); }
     const timeout = AbortSignal.timeout(this.codexHTTPTimeoutMs);
@@ -6065,14 +6163,20 @@ export class WorkerClient {
     );
     let res: Response;
     try {
-      res = await fetch(this.baseUrl + path, {
+      const send = errorPolicy === "grade-release" ? this.transport ?? fetch : fetch;
+      res = await send(this.baseUrl + path, {
         method: "POST",
         headers: { Authorization: `Bearer ${this.token}`, "X-Client-Version": this.version, "Content-Type": "application/json" },
         body: serialized,
         signal: combined,
+        ...(errorPolicy === "grade-release" ? { redirect: "error" } : {}),
       });
     } catch {
       throw failure();
+    }
+    if (errorPolicy === "grade-release" && res.status !== 200) {
+      void res.body?.cancel().catch(() => undefined);
+      throw new RequestError("POST", path, res.status, "");
     }
     if (res.status >= 400) {
       let text: string;
@@ -6080,15 +6184,18 @@ export class WorkerClient {
         text = (await readBoundedText(res, ERROR_BODY_MAX_BYTES)).trim();
       } catch {
         // Release refusals remain definite when their body is lost; refresh keeps its ambiguity contract.
-        if ((errorPolicy === "release" && !isTransientStatus(res.status)) || [400, 401, 403, 404].includes(res.status)) throw new RequestError("POST", path, res.status, "");
+        if ((errorPolicy !== undefined && !isTransientStatus(res.status)) || [400, 401, 403, 404].includes(res.status)) throw new RequestError("POST", path, res.status, "");
         throw failure();
       }
       throw new RequestError("POST", path, res.status, text);
     }
     let text: string;
     try {
-      text = await readCodexSuccessText(res);
+      text = errorPolicy === "grade-release"
+        ? await readBoundedText(res, CODEX_SUCCESS_BODY_MAX_BYTES, true, combined)
+        : await readCodexSuccessText(res);
     } catch (err) {
+      if (err instanceof ResponseBodyOverflowError) throw codexResponseError();
       if (err instanceof CodexRequestFailure && err.kind === "response") throw err;
       throw failure();
     }

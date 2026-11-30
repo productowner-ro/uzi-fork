@@ -7,8 +7,9 @@ audience: user
 # Run environment variables
 
 Give a repo's runs named settings and credentials, such as a database URL or a
-package index token. Each variable belongs to one repo and is either **secret**
-or **plain**. Values are sealed through your per-user vault.
+package index token. Each variable belongs to one repo, or to your account for
+all your repos (see [Variables for all your repos](#variables-for-all-your-repos)),
+and is either **secret** or **plain**. Values are sealed through your per-user vault.
 
 Set them under **Repos → Environment variables**. Writes are web-only. The CLI
 can list a repo's variables read-only: `uzi repo env list <id>`
@@ -28,7 +29,7 @@ job receives CI variables. Tools that read the environment work unchanged.
   claim (a resume re-claims); a run keeps the set it was given until then. A
   description-only edit does not interrupt a claim in progress, so a run can
   carry the previous description.
-- **Precedence**: user variables have the lowest precedence. A name the worker
+- **Precedence**: these variables have the lowest precedence. A name the worker
   sets itself is never replaced or removed by a variable, and the worker drops
   a variable whose name breaks the rules below, with a run event naming it.
 - **Worker support**: delivery needs a worker that reports `run_env_v1`, and a
@@ -36,13 +37,17 @@ job receives CI variables. Tools that read the environment work unchanged.
   (the protected two-uid worker: compose workers by default, k8s with
   `UZI_WORKER_UID_SPLIT`; see [Configuration](configuration.md)). A run whose
   repo has variables is never claimed by an older or single-user worker, and
-  run health says "no online worker supports repo variables (run_env_v1); repo
-  variables need a current two-uid worker (UZI_UID_SPLIT, or UZI_WORKER_UID_SPLIT
-  on hosted workers)" while none is online. Such a run waits for a two-user
+  run health says "no online worker supports run environment variables: repo
+  variables need a worker reporting run_env_v1, and user-level variables need one
+  reporting run_env_v2 (a current worker image); both need the two-uid worker split
+  (UZI_UID_SPLIT, or UZI_WORKER_UID_SPLIT on hosted workers)" while
+  none is online. Such a run waits for a two-user
   worker; if a single-user worker is somehow handed one, it refuses the run
   before starting anything. Cross-check children get no variables, but one claimed
-  by a worker without `run_env_v1` ends as checker unavailable, which asks for a
-  human decision; upgrade the worker to avoid it.
+  by a worker that reports neither `run_env_v1` nor `run_env_v2` (v2 implies v1)
+  ends as checker unavailable, which asks for a human decision; upgrade the worker
+  to avoid it. A run that carries a user-level variable needs `run_env_v2`: see
+  [Variables for all your repos](#variables-for-all-your-repos).
 
 ## Secret or plain
 
@@ -325,22 +330,25 @@ denied:
   `API_TIMEOUT_MS`, `MAX_THINKING_TOKENS`, `MAX_MCP_OUTPUT_TOKENS`,
   `NODE_INSPECTOR_IPC`, `VSCODE_INSPECTOR_OPTIONS`, `API_FORCE_IDLE_TIMEOUT`,
   `ENABLE_TOOL_SEARCH`, `SLASH_COMMAND_TOOL_CHAR_BUDGET`, `AUTOMODE_DECISION_LOG`,
-  `NODE_USE_SYSTEM_CA`, and `_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL` (a
+  `NODE_USE_SYSTEM_CA`, `SANDBOX_RUNTIME`, `SANDBOX_OFFICE_PDF_SEND`, and
+  `_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL` (a
   provider selector whose leading underscore escapes the `CLAUDE_` prefix).
 - Telemetry switches the Claude CLI reads outside the denied prefixes:
   `ENABLE_BETA_TRACING_DETAILED`, `ENABLE_ENHANCED_TELEMETRY_BETA`,
-  `BETA_TRACING_ENDPOINT`. `OTEL_*` names outside the denied `OTEL_LOG_` and
-  `OTEL_EXPORTER_OTLP_` prefixes and `OTEL_RESOURCE_ATTRIBUTES` are allowed for your own application: the CLI
-  starts no third-party OpenTelemetry exporter unless
+  `BETA_TRACING_ENDPOINT` and `OTEL_RESOURCE_INCLUDE_HOST`. The denied
+  OpenTelemetry names are `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_RESOURCE_INCLUDE_HOST`,
+  and names starting with `OTEL_LOG_` or `OTEL_EXPORTER_OTLP_`. Other `OTEL_*`
+  names are available for your own application's telemetry. The CLI starts no
+  third-party OpenTelemetry exporter unless
   `CLAUDE_CODE_ENABLE_TELEMETRY` (denied by the `CLAUDE_` prefix) or the beta
   tracing pair above is set, and the worker never sets them. `OTEL_LOG_` is
   denied because `OTEL_LOG_RAW_API_BODIES=file:<dir>` makes the CLI write raw
   API request and response bodies to that directory; `OTEL_EXPORTER_OTLP_` is
   denied as exporter endpoint and header wiring.
-- Managed directories the sandbox reads: `TEMP`, `TMP`, `SYSTEMDRIVE`. These
-  are the uppercase spellings of Windows variables (the Windows environment
-  lookup is case-insensitive); API names stay uppercase-only, so the mixed-case
-  `SystemDrive`, `Temp` and `Tmp` are rejected by the name rule.
+- Managed directories the sandbox reads include `TEMP`, `TMP`, `SYSTEMDRIVE`,
+  `PROGRAMFILES`, and `SANDBOX_OFFICE_PDF_DIR`. The API accepts uppercase names
+  only, so mixed-case names such as `ProgramFiles` and `SystemDrive` are
+  rejected before the reserved-name check.
 
 Allowed: `DATABASE_URL`, cloud credentials such as `AWS_ACCESS_KEY_ID`,
 `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` and `GOOGLE_APPLICATION_CREDENTIALS`,
@@ -434,15 +442,94 @@ POM receives them; use 3.10.0 or later.
 | `REGISTRY_USER` | plain | the user name | Usually not sensitive. |
 | `REGISTRY_PASSWORD` | secret | the password or token | A credential. |
 
-The agent or your repo scripts log in, for example:
+The agent or your repo scripts log in once, and later commands in the same run
+use the login, on both the Claude and the Codex harness:
 
 ```sh
-printf '%s' "$REGISTRY_PASSWORD" | docker login "$REGISTRY_HOST" -u "$REGISTRY_USER" --password-stdin &&
-  docker pull "$REGISTRY_HOST/team/image:tag"
+printf '%s' "$REGISTRY_PASSWORD" | docker login "$REGISTRY_HOST" -u "$REGISTRY_USER" --password-stdin
+# a later command in the same run
+docker pull "$REGISTRY_HOST/team/image:tag"
 ```
 
-A login does not yet persist across commands, so log in in the same command
-that uses the registry.
+When Docker writes the login to the run's `.docker/config.json` (the default on
+uzi's worker images, see *Credential helpers* below), it lasts for the rest of
+the run when the worker has Docker, including image builds and test libraries
+that read the Docker client configuration. Each
+run has its own Docker client configuration directory, `.docker` in the run's
+home directory, and the worker points `DOCKER_CONFIG` at it, so you cannot set
+`DOCKER_CONFIG` yourself.
+
+Things to know:
+
+- **A resumed run may need to log in again.** A login made before a pause may be
+  gone when the run resumes on another worker or in a new attempt's home
+  directory. The agent is told this on resume; if a pull or build is refused
+  for authentication, log in again.
+- **Where the login is kept.** The login file (`config.json`) lives in the run's
+  home directory until that home is removed, including while the run is parked.
+  It is removed with the home, and kept with it where the home is kept.
+- **Other runs of the same user can read it.** Runs of one user on the same
+  worker share a user ID, so another run there can read and modify that
+  directory. This always holds on Claude. On Codex it is prevented only where
+  Landlock is applied (`UZI_CODEX_COMMAND_SANDBOX`): always in `required`, and
+  in `best-effort` on a kernel with Landlock. With `off` (the default) it holds
+  too. Store
+  only read-only, narrowly scoped registry credentials.
+- **Credential helpers.** uzi's guarantee covers only a login Docker writes to
+  the run's `.docker/config.json`. The worker images ship no
+  `pass` and no `docker-credential-*` helper, so with the run's empty
+  configuration that is where `docker login` writes it. When the configuration
+  holds no `credsStore`, no `credHelpers` and no saved login, the Docker CLI on
+  Linux picks `pass` if `pass` is on
+  `PATH`, otherwise `secretservice`, and uses that helper when its
+  `docker-credential-pass` or `docker-credential-secretservice` binary is on
+  `PATH` (for example, a repo that adds one through devbox). The login is then
+  stored by that helper, not in the run's directory, and is not covered: whether
+  a later command finds it, and when it is removed, depend on the helper and its
+  store, not on uzi. uzi's cleanup of the run's home does not remove it. Log in
+  in the same command that uses the registry in that case, and log out when
+  done.
+- **A refused directory.** On Codex, if the sandbox cannot set up the directory
+  (for example a planted symlink), the command prints
+  `Docker config directory unavailable` on stderr and runs without a persistent
+  login; log in in the same command that uses the registry.
+
+## Variables for all your repos
+
+A **user-level** variable belongs to your account and applies to every repo you
+own, so services of one product that share a value need it entered once.
+
+- **Where**: **Settings → Environment variables for all your repos**, below the
+  vault card. Writes are web-only. List them read-only with
+  `uzi env list [--json]` ([CLI reference](./cli.md)); like `uzi repo env list`,
+  it never shows a secret's value.
+- **Same rules**: names, values, secret or plain, the vault, edit, disable,
+  delete and the locked-vault behavior above all apply. The user scope has its
+  own limit of 50 variables and 256 KiB of values, and the retired-history budget
+  is shared by your repo and user variables.
+- **Precedence**: a run on a repo gets that repo's enabled variables plus your
+  enabled user-level variables whose name no repo variable of that repo holds. A
+  repo variable of the same name wins. A **disabled** repo variable still hides
+  the user-level one for that repo, so disabling a repo variable never swaps in
+  the user-level value; a repo variable that is only pending deletion does not
+  hide it.
+- **Worker requirement**: a run with any user-level variable in effect is claimed
+  only by a worker that reports `run_env_v2`, which a current worker image does
+  under the two-uid split. A worker that reports only `run_env_v1` still serves
+  repo variables, but never receives a user-level one; such a run waits (run
+  health gives the reason quoted under [Which runs get them](#which-runs-get-them))
+  until a current worker is online. While an upgrade is rolling out, an API
+  server still on the older version can start such a run without its
+  user-level variables, plain or secret; this short window is accepted.
+- **Size**: a user-level save checks the secret size budget against your largest
+  repo, because the variable reaches every repo's runs.
+- **Masking**: a user-level secret that was delivered to a run and is later
+  shadowed by a repo variable of the same name stays masked in that run's output.
+  Masking values can reach a worker that reports only `run_env_v1`; they are used
+  only to redact, never as delivered variables, and only for the owner's runs.
+
+Each repo's variable count in the repo list still counts that repo's variables
+only.
 
 ## Edit, disable, delete
 

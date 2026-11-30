@@ -1,10 +1,11 @@
+import { EVAL_GRADE_PAIRWISE_CAPABILITY, EVAL_GRADE_PROVIDER_CAPABILITY } from "./eval-grade-contract.js";
 import { policyOwnershipGeneration } from "./policy-resolve.js";
 import { freshResumeCapabilities } from "./fresh-resume.js";
 import { TASK_CHECKPOINT_COORDINATES_CAPABILITY } from "./checkpoint-coordinates.js";
 import type { WorkerClient } from "./client.js";
 import { RequestError } from "./client.js";
-import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY } from "./provider-binding.js";
-import { RUN_ENV_CAPABILITY } from "./run-env-claim.js";
+import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY } from "./provider-binding.js";
+import { RUN_ENV_CAPABILITY, RUN_ENV_V2_CAPABILITY } from "./run-env-claim.js";
 import { TerminalRejectionCoordinator } from "./terminal-rejections.js";
 import { replaySegment } from "./batcher.js";
 import type { Outbox, PendingFinalize } from "./outbox.js";
@@ -171,6 +172,7 @@ export class Worker {
     // PRD #4208 M1: present only on the DinD lane with epoch participation. Its presence is what
     // advertises `hibernation_inventory_v1`; its heartbeat report and member handling live here.
     private readonly hibernation?: HibernationInventoryController,
+    private readonly executeEvalGrade?: (claim: ClaimResponse, signal: AbortSignal) => Promise<void>,
   ) {
     // Existing constructor callers with a real outbox/client also reconcile after restart.
     if (!this.terminalRejections && outbox && typeof client.reportTerminalRejections === "function" &&
@@ -1042,6 +1044,9 @@ export class Worker {
           // clause then lets only a worker advertising 'job_files_v1' claim it, so an api rolled
           // ahead of the fleet never hands a new-protocol job to an image without this.
           "job_files_v1",
+          // This image isolates eval trial delivery and uploads artifacts to the API.
+          "eval_trial_v1",
+          ...(this.executeEvalGrade ? ["eval_grade_v1", EVAL_GRADE_PAIRWISE_CAPABILITY, EVAL_GRADE_PROVIDER_CAPABILITY] : []),
           // PRD #2149 M1: claims requiring a plan cross-check park at the human gate
           // until the checker arrives in M2. The server only offers them to workers
           // that advertise this fail-closed gate.
@@ -1096,7 +1101,10 @@ export class Worker {
           // uid split (uidSplitActive); a single-uid worker does not advertise it, so the api's
           // placement clause keeps runs that carry variables (or secret receipts) off it.
           // sdk-executor's phaseSetup refusal (assertRunEnvDeliverable) is the second check.
-          ...(uidSplitActive() ? [RUN_ENV_CAPABILITY] : []),
+          // run_env_v2 (PRD #4416 M4): the same decoder also accepts user-scope variables at the
+          // doubled bounds. Same uid-split condition as run_env_v1; the api sends user scope only
+          // to a worker advertising it.
+          ...(uidSplitActive() ? [RUN_ENV_CAPABILITY, RUN_ENV_V2_CAPABILITY] : []),
           // PRD #4322 M1a: this image runs a Claude provider-bound JUDGE (judge-runner.ts provider path).
           // Advertised UNCONDITIONALLY: the api places a provider judge only on a worker advertising it
           // (placement 00534), and client.ts requireProviderCapability refuses a provider judge claim on
@@ -1159,7 +1167,13 @@ export class Worker {
         if (this.config.memoryGuard?.enabled) protocolCapabilities.push("worker_memory_pressure_v1", "worker_memory_authority_claim_v1", "memory_park_settlement_v1");
         if (this.config.crossCheckSlots > 0) {
           protocolCapabilities.push("cross_check_lane_v1");
-          if (this.crossCheckRunner && this.config.codexHarness?.advertise) protocolCapabilities.push("cross_check_code_v1");
+          if (this.crossCheckRunner && this.config.codexHarness?.advertise) {
+            protocolCapabilities.push("cross_check_code_v1");
+            // Issue #4574 M2: this build runs a Codex provider-bound cross-check (cross-check-runner.ts
+            // provider branch), so it advertises codex_provider_checker_v1 under the Codex harness gate
+            // with a cross-check slot and runner.
+            protocolCapabilities.push(CODEX_PROVIDER_CHECKER_CAPABILITY);
+          }
         }
         protocolCapabilities.push("pending_outcome_scoped_claim_v1");
         // Issue #4628: fresh resume destination. Only a hosted slot (a UUID UZI_POD_UID) is a destination, and the api also
@@ -1656,7 +1670,11 @@ export class Worker {
           const releaseProtection = this.terminalRejections?.protectExecution(claim.run_id);
           let exec: Promise<void>;
           try {
-            exec = claim.kind === "cross_check"
+            exec = claim.kind === "eval_grade"
+            ? this.executeEvalGrade?.(claim, signal) ?? Promise.reject(new Error("no eval grade runner wired"))
+            : claim.kind === "eval_trial" || claim.eval_trial !== undefined || claim.secrets?.forge_fetch_pat !== undefined
+            ? this.runner.execute(claim)
+            : claim.kind === "cross_check"
             ? this.crossCheckRunner
               ? this.crossCheckRunner.execute(claim, signal)
               : this.client.reportState(claim.run_id, { status: "failed", claim_generation: claim.claim_generation,

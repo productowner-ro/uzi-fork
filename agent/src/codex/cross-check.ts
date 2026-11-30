@@ -1,3 +1,5 @@
+import { EVAL_GRADE_BRIEF, EVAL_GRADE_RESULT_LIMIT, EVAL_GRADE_SCHEMA, InvalidEvalGradeResult, validateEvalGradeResult, type EvalGradeClaim } from "../eval-grade-contract.js";
+import { assertResidueQuarantineOpen } from "../residue-quarantine.js";
 import { crossCheckExecutionError } from "../cross-check-diagnostic.js";
 import { acquireCodexOperationScope, codexOperationAuthorityIdentity } from "../codex-operation-scope.js";
 // Dedicated one-turn checker lifecycle. It never enters CodexExecutor's lead loop.
@@ -20,7 +22,11 @@ import { ExecutionRegistry, newLocalExecutionEpoch } from "./registry.js";
 import { createCodexTransport, CodexTransportError, type CodexTransport, type CodexNotification, type CodexThreadTokenUsage } from "./transport.js";
 import { CrossCheckCheckerUnavailableError } from "./model-rejection.js";
 import { createCodexAppServerAuth, type CodexAppServerAuthSession } from "./appserver-auth.js";
-import { selectCodexBinding } from "./select.js";
+import { selectCodexExecutionAuthority } from "./select.js";
+import { codexCustomProviderName } from "./config.js";
+import { ProviderModelUnmappedError, resolveCodexProviderModelSlot } from "../provider-binding.js";
+import { makeTextRedactor, providerKeyForms, redactStrings } from "../redact.js";
+import type { ClaimCodexProviderBinding } from "../protocol.js";
 import { CodexUsageAccountant } from "./token-accounting.js";
 import { launchCodexRoot, launchCodexEffectRoot, CODEX_BIN, SUPERVISOR_BIN, PROVIDER_CHILD_ARGV, type CodexRootHandle } from "./launcher.js";
 import { prepareCodexRunHome, buildAppServerRefreshBridge } from "./codex-executor.js";
@@ -350,48 +356,165 @@ function ownerSteeringFences(steering: ClaimResponse["cross_check_owner_steering
 
 export interface CrossCheckModelDeps {
  launchProvider?: typeof launchCodexRoot;
+ /** Validated private-CA bundle (config.codexExtraCa); carried only by a provider-bound launch. */
+ codexExtraCa?: import("./extra-ca.js").ValidatedExtraCa;
  launchFileop?: typeof launchCodexEffectRoot;
  prepareHome?: typeof prepareCodexRunHome;
  wireFileop?: typeof wireFileopHelper;
+ /** Usage-checkpoint pacing (issue #4842); test seams. Defaults: 10 s, 100 offers per claim, the real clock and timers. */
+ usageCheckpointIntervalMs?: number;
+ usageCheckpointCap?: number;
+ now?: () => number;
+ setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+ clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
 }
 
+/** The status-frame event of a running-usage checkpoint; the cross-check runner recognises it by this name. */
+export const CODEX_USAGE_CHECKPOINT_EVENT = "codex_usage_checkpoint";
+const USAGE_CHECKPOINT_INTERVAL_MS = 10_000;
+const USAGE_CHECKPOINT_CAP = 100;
+
 export class CodexCrossCheck {
- constructor(private readonly client: Pick<WorkerClient, "releaseCodex" | "refreshCodex"> & Partial<Pick<WorkerClient, "codexAdmissionReporter" | "hasFeature" | "codexOperationNegotiation" | "checkCodexOperationAdmission" | "retainCodexOperationFlight">>, private readonly log: Logger, private readonly deps: CrossCheckModelDeps = {}) {}
+ constructor(private readonly client: Pick<WorkerClient, "releaseCodex" | "refreshCodex"> & Partial<Pick<WorkerClient, "releaseEvalGradeCodex" | "codexAdmissionReporter" | "hasFeature" | "codexOperationNegotiation" | "checkCodexOperationAdmission" | "retainCodexOperationFlight">>, private readonly log: Logger, private readonly deps: CrossCheckModelDeps = {}) {}
 
  async run(claim: ClaimResponse, checkout: string, home: string, signal: AbortSignal,
   postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup?: () => void,
     /** Activity recorder (PRD #3166); fed paths, line ranges and counts only: never a query or file content. */
     activity?: CheckActivityRecorder): Promise<string> {
-  const selected = selectCodexBinding(claim.secrets);
-  if (claim.kind !== "cross_check" || selected.kind !== "codex") throw new Error("cross-check requires Codex");
-  const prompt = crossCheckPrompt(claim);
-  const verdictLimit = claim.cross_check?.stage === "code" ? CODE_COVERAGE_LIMITS.verdictBytes : 64 * 1024;
-  const model = claim.config?.default_model?.trim();
-  if (!model) throw new Error("cross-check claim has no model");
-  if (claim.cross_check?.effort_source === "pin"
+  return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, activity);
+ }
+
+ async runGrade(claim: EvalGradeClaim, prompt: string, checkout: string, home: string, signal: AbortSignal,
+  postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup: () => void,
+  observeModel?: (model: string) => void): Promise<string> {
+  const capability = claim.eval_grade?.codex_capability;
+  const authMode = claim.eval_grade?.codex_auth_mode;
+  const provider = claim.secrets.provider;
+  const allowed = provider
+   ? provider.engine === "codex" && !capability && !authMode
+   : capability && (authMode === "api_key" || authMode === "subscription") && this.client.releaseEvalGradeCodex;
+  if (claim.kind !== "eval_grade" || claim.eval_grade?.harness !== "codex" ||
+      claim.secrets.codex || claim.secrets.anthropic_oauth_token || !allowed) {
+   confirmNativeCleanup();
+   throw new CrossCheckCheckerUnavailableError();
+  }
+  const grade = provider ? { prompt } : { prompt, capability: capability!, authMode: authMode as "api_key" | "subscription" };
+  try {
+   return await this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, undefined,
+    grade, observeModel);
+  } catch (error) {
+   if (error instanceof CrossCheckMalformedError) throw new InvalidEvalGradeResult();
+   throw error;
+  }
+ }
+
+ private async runChecker(claim: ClaimResponse, checkout: string, home: string, signal: AbortSignal,
+  postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup?: () => void,
+  activity?: CheckActivityRecorder, grade?: { prompt: string; capability?: undefined; authMode?: undefined } | { prompt: string; capability: string; authMode: "api_key" | "subscription" },
+  observeModel?: (model: string) => void): Promise<string> {
+  const grading = grade !== undefined;
+  let selected: ReturnType<typeof selectCodexExecutionAuthority> | undefined;
+  try {
+   if (!grading || claim.secrets.provider) selected = selectCodexExecutionAuthority(claim.secrets);
+  } catch (error) {
+   if (grading) confirmNativeCleanup?.();
+   throw error;
+  }
+  if (!grading && (claim.kind !== "cross_check" || selected?.kind !== "codex")) throw new Error("cross-check requires Codex");
+  const prompt = grade?.prompt ?? crossCheckPrompt(claim);
+  const verdictLimit = grading ? EVAL_GRADE_RESULT_LIMIT : claim.cross_check?.stage === "code" ? CODE_COVERAGE_LIMITS.verdictBytes : 64 * 1024;
+  const logicalModel = claim.config?.default_model?.trim();
+  const authority = selected?.kind === "codex" ? selected.binding : undefined;
+  const providerAuthority = authority?.authMode === "provider" ? authority : undefined;
+  const binding = authority?.authMode === "provider" ? undefined : authority;
+  // A vendor checker needs the claimed model; a provider checker resolves it through its frozen map.
+  if (!logicalModel && !providerAuthority) {
+   if (grading) confirmNativeCleanup?.();
+   throw new Error("cross-check claim has no model");
+  }
+  if (!grading && claim.cross_check?.effort_source === "pin"
    && !["low", "medium", "high", "xhigh", "max"].includes(claim.config?.default_effort ?? "")) {
    throw new CrossCheckCheckerUnavailableError();
   }
-  const modelPinned = claim.cross_check?.model_source === "pin";
-  const binding = selected.binding;
+  const modelPinned = grading || claim.cross_check?.model_source === "pin";
+  // Provider: the map slot selects the launch config; the slot's mapped target is the model every RPC
+  // and the usage accountant carry. An explicit owner pin must have its own slot; a missing slot is
+  // reported as checker_unavailable (CrossCheckCheckerUnavailableError), like the server's same-model guard.
+  const providerMap = providerAuthority?.providerBinding.model_map;
+  let providerSlot: ReturnType<typeof resolveCodexProviderModelSlot> | undefined;
+  if (providerMap) {
+   try {
+    providerSlot = resolveCodexProviderModelSlot(logicalModel, providerMap as ClaimCodexProviderBinding["model_map"], modelPinned);
+   } catch (err) {
+    if (grading) confirmNativeCleanup?.();
+    if (err instanceof ProviderModelUnmappedError) throw new CrossCheckCheckerUnavailableError();
+    throw err;
+   }
+  }
+  const providerEntry = providerMap && providerSlot ? providerMap[providerSlot]! : undefined;
+  const model = providerEntry ? providerEntry.model : logicalModel!;
   const secrets = new Set<string>();
   const registerToken = (token: string): void => {
    if (!secrets.has(token)) { secrets.add(token); this.log.addSecret(token); }
   };
-  registerToken(binding.accessToken);
-  registerToken(binding.capability);
+  if (grade?.capability !== undefined) registerToken(grade.capability);
+  if (binding) {
+   registerToken(binding.accessToken);
+   registerToken(binding.capability);
+  }
+  // Reference-counted against the runner's own registration of the same forms.
+  if (providerAuthority) for (const form of providerKeyForms(providerAuthority.providerBinding.credential)) registerToken(form);
+  const gradeUsage = (payload: Record<string, unknown>) =>
+   postUsage(grading ? redactStrings(payload, makeTextRedactor(Array.from(secrets))) : payload);
   const registry = new ExecutionRegistry(newLocalExecutionEpoch(0));
   const handles: CodexRootHandle[] = [];
   let transport: CodexTransport | undefined;
   let auth: CodexAppServerAuthSession | undefined;
   let fileopHandle: ReturnType<typeof wireFileopHelper> | undefined;
+  const authMode = grade?.authMode ?? binding?.authMode;
   const accountant = new CodexUsageAccountant();
   let usageInit = false;
+  // Issue #4842: best-effort running-usage checkpoints, so a cancelled or crashed check still
+  // reports what it used. First offer immediate, then at most one per interval (a single trailing
+  // timer carries the latest aggregate), capped per claim. An offer can never change the outcome.
+  const cpIntervalMs = this.deps.usageCheckpointIntervalMs ?? USAGE_CHECKPOINT_INTERVAL_MS;
+  const cpCap = this.deps.usageCheckpointCap ?? USAGE_CHECKPOINT_CAP;
+  const cpNow = this.deps.now ?? Date.now;
+  const cpSet = this.deps.setTimer ?? setTimeout;
+  const cpClear = this.deps.clearTimer ?? clearTimeout;
+  let cpOffered = 0;
+  let cpLastAt: number | undefined;
+  let cpTimer: ReturnType<typeof setTimeout> | undefined;
+  let cpDirty = false;
+  let cpClosed = false;
+  const offerCheckpoint = (): void => {
+   cpDirty = false;
+   if (cpClosed || cpOffered >= cpCap) return;
+   try {
+    const modelUsage = accountant.aggregateByModel(authMode ? { authMode, now: new Date(cpNow()) } : undefined);
+    if (modelUsage === undefined) return;
+    cpOffered++;
+    cpLastAt = cpNow();
+    void Promise.resolve(gradeUsage({ event: CODEX_USAGE_CHECKPOINT_EVENT, subtype: "cross_check", modelUsage }))
+     .catch((error: unknown) => this.log.warn("cross-check usage checkpoint failed", { run_id: claim.run_id, error: error instanceof Error ? error.message : String(error) }));
+   } catch (error) {
+    this.log.warn("cross-check usage checkpoint failed", { run_id: claim.run_id, error: error instanceof Error ? error.message : String(error) });
+   }
+  };
+  const noteUsageAdopted = (): void => {
+   if (!usageInit || cpClosed || cpOffered >= cpCap) return;
+   const wait = cpLastAt === undefined ? 0 : cpLastAt + cpIntervalMs - cpNow();
+   if (wait <= 0 && cpTimer === undefined) { offerCheckpoint(); return; }
+   cpDirty = true;
+   if (cpTimer === undefined) {
+    cpTimer = cpSet(() => { cpTimer = undefined; if (cpDirty) offerCheckpoint(); }, Math.max(0, wait));
+   }
+  };
   let cleanupOK = true;
   let succeeded = false;
   let completedText: string | undefined;
   let failure: { error: unknown } | undefined;
-  const operation = binding.authMode === "subscription"
+  const operation = !grading && binding?.authMode === "subscription"
    ? acquireCodexOperationScope(this.client, claim.run_id, claim.claim_generation ?? 0, {}, undefined, undefined, this.log, codexOperationAuthorityIdentity(binding.capability)) : undefined;
   const failedRoot = new AbortController();
   signal = AbortSignal.any([signal, failedRoot.signal]);
@@ -426,22 +549,46 @@ export class CodexCrossCheck {
    const ready = await fileopHandle.client.op({ op: "stat", path: "." });
    signal.throwIfAborted();
    if (!ready.ok) throw new Error("cross-check fileop confinement unverified");
-   const released = await this.client.releaseCodex(claim.run_id, { capability: binding.capability },
-    binding.authMode === "subscription"
-     ? { authMode: "subscription", chatgptAccountId: binding.chatgptAccountId, minimumGeneration: binding.generation }
-     : { authMode: "api_key" }, signal);
-   signal.throwIfAborted();
-   registerToken(released.access_token);
-   auth = createCodexAppServerAuth(binding.authMode === "subscription"
-    ? { mode: "subscription", initial: { accessToken: released.access_token, accountId: binding.chatgptAccountId },
-        bridge: buildAppServerRefreshBridge(claim.run_id, this.client, binding,
-         { value: released.auth_mode === "subscription" ? released.generation : binding.generation }, registerToken) }
-    : { mode: "api_key", apiKey: released.access_token });
-   const provider = await (this.deps.launchProvider ?? launchCodexRoot)({
-    kind: "provider", ownedDataRoot: path.join(home, "codex-data", randomUUID()),
+   if (grade?.capability !== undefined) {
+    assertResidueQuarantineOpen("provider_turn");
+    const released = await this.client.releaseEvalGradeCodex!(claim.run_id, grade.capability, grade.authMode, signal);
+    signal.throwIfAborted();
+    registerToken(released.access_token);
+    auth = createCodexAppServerAuth(released.auth_mode === "subscription"
+     ? { mode: "subscription", initial: { accessToken: released.access_token, accountId: released.chatgpt_account_id },
+         bridge: { refresh: async () => { throw new Error("eval grade Codex refresh disabled"); } } }
+     : { mode: "api_key", apiKey: released.access_token });
+   } else if (providerAuthority) {
+    // The frozen provider key is the only credential: no vendor release or refresh, no operation scope.
+    auth = createCodexAppServerAuth({ mode: "provider", apiKey: providerAuthority.providerBinding.credential });
+   } else {
+    const vendor = binding!;
+    const released = await this.client.releaseCodex(claim.run_id, { capability: vendor.capability },
+     vendor.authMode === "subscription"
+      ? { authMode: "subscription", chatgptAccountId: vendor.chatgptAccountId, minimumGeneration: vendor.generation }
+      : { authMode: "api_key" }, signal);
+    signal.throwIfAborted();
+    registerToken(released.access_token);
+    auth = createCodexAppServerAuth(vendor.authMode === "subscription"
+     ? { mode: "subscription", initial: { accessToken: released.access_token, accountId: vendor.chatgptAccountId },
+         bridge: buildAppServerRefreshBridge(claim.run_id, this.client, vendor,
+          { value: released.auth_mode === "subscription" ? released.generation : vendor.generation }, registerToken) }
+     : { mode: "api_key", apiKey: released.access_token });
+   }
+   const ownedDataRoot = path.join(home, "codex-data", randomUUID());
+   if (grading) assertResidueQuarantineOpen("provider_turn");
+   const provider = await (this.deps.launchProvider ?? launchCodexRoot)(providerAuthority ? {
+    kind: "provider", ownedDataRoot,
+    providerBinding: providerAuthority.providerBinding as ClaimCodexProviderBinding,
+    ...(this.deps.codexExtraCa ? { codexExtraCa: this.deps.codexExtraCa } : {}),
+    model: providerSlot!, codexBin: CODEX_BIN, supervisorBin: SUPERVISOR_BIN, childArgv: PROVIDER_CHILD_ARGV,
+    cwd: checkout, useAppServerAuth: true, authMode: "provider", codeModeHost: true,
+    crossCheckReadOnly: true,
+   } : {
+    kind: "provider", ownedDataRoot,
     provider: { name: "openai", baseUrl: "https://api.openai.com/v1", envKey: "OPENAI_API_KEY" },
     model, codexBin: CODEX_BIN, supervisorBin: SUPERVISOR_BIN, childArgv: PROVIDER_CHILD_ARGV,
-    cwd: checkout, useAppServerAuth: true, authMode: binding.authMode, codeModeHost: true,
+    cwd: checkout, useAppServerAuth: true, authMode: authMode!, codeModeHost: true,
     crossCheckReadOnly: true,
    });
    own(provider);
@@ -487,16 +634,22 @@ export class CodexCrossCheck {
     spawnCommand: async () => { throw new Error("checker has no command authority"); },
     delegate: async () => { throw new Error("checker has no delegation authority"); },
    });
-   const thread = await startupRequest<{ thread?: { id?: string } }>("thread/start", {
-    model, modelProvider: "openai", cwd: checkout, approvalPolicy: "never", ephemeral: true,
-    environments: [], dynamicTools: buildCodexDynamicTools(GRANTS), developerInstructions: claim.cross_check?.stage === "code"
+   const thread = await startupRequest<{ thread?: { id?: string }; model?: string }>("thread/start", {
+    model, modelProvider: providerAuthority ? codexCustomProviderName(providerAuthority.providerBinding) : "openai",
+    cwd: checkout, approvalPolicy: "never", ephemeral: true,
+    environments: [], dynamicTools: buildCodexDynamicTools(GRANTS), developerInstructions: grading ? EVAL_GRADE_BRIEF : claim.cross_check?.stage === "code"
     ? codeCrossCheckBriefWithGuidance("Read and Search", codeGuidanceOf(claim)) : BRIEF,
-    config: { shell_tool: false, project_doc_max_bytes: 0, projects: { [checkout]: { trust_level: "untrusted" } } },
+    config: { shell_tool: false, project_doc_max_bytes: 0, projects: { [checkout]: { trust_level: "untrusted" } },
+     ...(providerEntry?.context_window !== undefined ? { model_context_window: providerEntry.context_window } : {}) },
    });
    threadId = thread.thread?.id;
    if (typeof threadId !== "string" || !threadId) throw new Error("cross-check missing thread");
+   const observedModel = thread.model;
+   if (grading && typeof observedModel === "string" && !Array.from(secrets).some(secret => observedModel.includes(secret))) {
+    observeModel?.(observedModel);
+   }
    accountant.registerThread(threadId, model, false);
-   await postUsage({ event: "init", model, harness: "codex" });
+   await gradeUsage({ event: "init", model, harness: "codex" });
    usageInit = true;
    let permit: (() => boolean | void) | undefined;
    do {
@@ -504,11 +657,14 @@ export class CodexCrossCheck {
     signal.throwIfAborted();
    } while (permit?.() === false);
    startingTurn = true;
-   const admissionAttempt = this.client.codexAdmissionReporter?.(claim.run_id, claim.claim_generation)?.begin(threadId);
+   // The admission reporter feeds the vendor account's rate-limit state; a gateway limit on a provider
+   // checker is a non-pass only and must never reach a vendor cooldown, so a provider run opens none.
+   const admissionAttempt = grading || providerAuthority ? undefined
+    : this.client.codexAdmissionReporter?.(claim.run_id, claim.claim_generation)?.begin(threadId);
    const turn = await startupRequest<{ turn?: { id?: string } }>("turn/start", {
     threadId, model, ...(claim.config?.default_effort ? { effort: claim.config.default_effort } : {}),
     input: [{ type: "text", text: prompt }], environments: [],
-    ...(claim.cross_check?.stage === "plan" ? { outputSchema: PLAN_VERDICT_SCHEMA } : {}),
+    ...(grading ? { outputSchema: EVAL_GRADE_SCHEMA } : claim.cross_check?.stage === "plan" ? { outputSchema: PLAN_VERDICT_SCHEMA } : {}),
    });
    startingTurn = false;
    const turnId = turn.turn?.id;
@@ -577,7 +733,7 @@ export class CodexCrossCheck {
     if (bound && note.method?.startsWith("item/")) modelActivity = true;
     if (note.kind === "token_usage_updated" && note.threadId === threadId && note.turnId === turnId) {
      if (hasOutput(note.usage)) modelActivity = true;
-     accountant.record(threadId, note.usage);
+     if (accountant.record(threadId, note.usage)) noteUsageAdopted();
     } else if (note.method === "item/tool/call" && note.kind === "activity" && note.requestId !== undefined) {
      if (++calls > 200) throw crossCheckExecutionError("tool_budget_exceeded");
      if (!bound || typeof params?.callId !== "string") throw new Error("cross-check foreign tool callback");
@@ -605,7 +761,10 @@ export class CodexCrossCheck {
      if (item?.type === "agentMessage") bindAssistant("start", item.id, item.phase, bound);
     } else if (note.method === "item/agentMessage/delta") {
      const item = bindAssistant("delta", params?.itemId, params?.phase, bound);
-     if (typeof params?.delta !== "string" || Buffer.byteLength(params.delta) > verdictLimit - textBytes) throw new CrossCheckMalformedError("cross-check verdict text budget exceeded", "stream_cap");
+     if (typeof params?.delta !== "string" || Buffer.byteLength(params.delta) > verdictLimit - textBytes) {
+      if (grading) throw new InvalidEvalGradeResult();
+      throw new CrossCheckMalformedError("cross-check verdict text budget exceeded", "stream_cap");
+     }
      textBytes += Buffer.byteLength(params.delta);
      item.streamed = true;
      streamedText += params.delta;
@@ -615,6 +774,7 @@ export class CodexCrossCheck {
       const state = bindAssistant("completion", item.id, item.phase, bound);
       if (typeof item.text !== "string" || Buffer.byteLength(item.text) > verdictLimit
        || (!state.streamed && Buffer.byteLength(item.text) > verdictLimit - textBytes)) {
+       if (grading) throw new InvalidEvalGradeResult();
        throw new CrossCheckMalformedError("cross-check requires one bounded complete verdict", "completion_invalid");
       }
       if (state.streamed && streamedText !== item.text) throw new CrossCheckMalformedError("cross-check streamed verdict disagrees with completion", "stream_mismatch");
@@ -641,7 +801,10 @@ export class CodexCrossCheck {
       if (authenticatedNotes.has(note)) throw crossCheckExecutionError("no_complete_verdict");
       throw new Error("cross-check terminal turn has no complete verdict");
      }
-     if (claim.cross_check?.stage === "code") {
+     if (grading) {
+      if (Array.from(secrets).some(secret => verdictText!.includes(secret))) throw new InvalidEvalGradeResult();
+      verdictText = validateEvalGradeResult(verdictText, makeTextRedactor(Array.from(secrets)));
+     } else if (claim.cross_check?.stage === "code") {
       validateCodeFindings(verdictText);
      } else {
       try { validateVerdict(verdictText); }
@@ -668,6 +831,11 @@ export class CodexCrossCheck {
   } catch (error) {
    failure = { error };
   } finally {
+   // The last coalesced checkpoint goes out first, synchronously, and the path then closes so the
+   // final result is always the last usage frame.
+   if (cpDirty) offerCheckpoint();
+   cpClosed = true;
+   if (cpTimer !== undefined) { cpClear(cpTimer); cpTimer = undefined; }
    operation?.close();
    signal.removeEventListener("abort", stopAdmission);
    auth?.closeAdmissionAndCancel();
@@ -681,8 +849,9 @@ export class CodexCrossCheck {
    }
    try { await fileopHandle?.dispose(); } catch { cleanupOK = false; }
    try {
-    if (usageInit) await postUsage({ event: "result", subtype: "cross_check", is_error: !succeeded || !cleanupOK || signal.aborted,
-     modelUsage: accountant.aggregateByModel({ authMode: binding.authMode, now: new Date() }) ?? {} });
+    if (usageInit) await gradeUsage({ event: "result", subtype: "cross_check", is_error: !succeeded || !cleanupOK || signal.aborted,
+     // A provider run reports tokens but never a vendor-table cost: no pricing context at all.
+     modelUsage: accountant.aggregateByModel(authMode ? { authMode, now: new Date() } : undefined) ?? {} });
    } catch (error) {
     failure ??= { error };
    } finally {

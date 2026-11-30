@@ -4,7 +4,11 @@
 //
 // The resolver is pure and is what the executors send AND what the reporter reports, so the record
 // is by construction the request. The reporter is best-effort and never throws into a turn: a
-// failed, slow or refused report must not change what the run does.
+// failed, slow or refused report must not change what the lead's own run does.
+// PRD #4574 M2: the record now also gates provider-involved cross-checks. The server's same-model
+// guard reads it (the highest-seq row for the lead's claim generation and phase). A missing record
+// never changes the lead's run; it fails such a check closed, reported as checker_unavailable
+// (internal reason model_unresolved), so a dropped report costs a check, not safety.
 
 import type { LeadConfigPostOutcome } from "./client.js";
 import { isCodexRoleModel } from "./codex/render.js";
@@ -183,6 +187,7 @@ export class LeadConfigReporter {
   };
   private queue: QueuedRow[] = [];
   private inFlight = false;
+  private lastQueued?: Promise<void>;
 
   constructor(opts: LeadConfigReporterOptions) {
     this.client = opts.client;
@@ -324,10 +329,22 @@ export class LeadConfigReporter {
 
   // ── delivery ───────────────────────────────────────────────────────────────
 
+  /** Give a finishing eval trial a bounded chance to deliver its final observation. */
+  async awaitPending(signal: AbortSignal): Promise<void> {
+    const pending = this.lastQueued;
+    if (!pending || signal.aborted) return;
+    let stopped!: () => void;
+    const abort = new Promise<void>((resolve) => { stopped = resolve; });
+    signal.addEventListener("abort", stopped, { once: true });
+    try { await Promise.race([pending, abort]); }
+    finally { signal.removeEventListener("abort", stopped); }
+  }
+
   private enqueue(body: LeadConfigReportBody): Promise<void> | undefined {
     if (this.disabled) return undefined;
     let settle!: () => void;
     const settled = new Promise<void>((resolve) => { settle = resolve; });
+    this.lastQueued = settled;
     this.queue.push({ body, settled, settle });
     while (this.queue.length > LEAD_CONFIG_QUEUE_MAX) {
       const dropped = this.queue.shift()!;

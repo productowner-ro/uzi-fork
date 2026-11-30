@@ -555,8 +555,20 @@ WHERE w.id = ANY($1::uuid[])
                           OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities)
                               AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
                               AND 'codex_runtime_v2' = ANY(w.protocol_capabilities)
-                              AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities))))
+                              AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))))
                       AND r.status NOT IN ('completed', 'failed', 'cancelled')))
+      OR (w.last_heartbeat_at IS NOT NULL
+          AND NOT ('eval_trial_v1' = ANY(w.protocol_capabilities))
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.kind = 'eval_trial'
+                      AND r.status = 'queued'
+                      AND r.claim_generation = 0))
+      OR (w.last_heartbeat_at IS NOT NULL
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.kind = 'eval_grade'
+                      AND NOT fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id)
+                      AND r.status = 'queued'
+                      AND r.claim_generation = 0))
       OR (w.online_since IS NOT NULL
           AND NOT ('codex_runtime_v3' = ANY(w.protocol_capabilities))
           AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
@@ -1057,8 +1069,20 @@ WHERE w.ephemeral
                           OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities)
                               AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
                               AND 'codex_runtime_v2' = ANY(w.protocol_capabilities)
-                              AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities))))
+                              AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))))
                       AND r.status NOT IN ('completed', 'failed', 'cancelled')))
+      OR (w.last_heartbeat_at IS NOT NULL
+          AND NOT ('eval_trial_v1' = ANY(w.protocol_capabilities))
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.kind = 'eval_trial'
+                      AND r.status = 'queued'
+                      AND r.claim_generation = 0))
+      OR (w.last_heartbeat_at IS NOT NULL
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.kind = 'eval_grade'
+                      AND NOT fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id)
+                      AND r.status = 'queued'
+                      AND r.claim_generation = 0))
       OR (w.online_since IS NOT NULL
           AND NOT ('codex_runtime_v3' = ANY(w.protocol_capabilities))
           AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
@@ -1121,6 +1145,10 @@ type LockReapableEphemeralWorkersParams struct {
 //	    The register-before-heartbeat caveat in (e) applies here too. Existing cap and
 //	    tick limits bound concurrency and rate, but total reprovision cycles remain
 //	    unbounded while the provisioned image lacks v3. Busy and custody guards apply.
+//	(i) A registered worker missing eval_trial_v1 cannot serve its queued, never
+//	    claimed eval trial. Reap it to free the bound-worker slot for a replacement.
+//	    The busy and custody guards still apply, and unregistered workers keep
+//	    their normal provision deadline.
 //	(f) PRD #2006: arm (a) is spared while the worker's ephemeral lease is live at
 //	    clock_timestamp(); the lease ending (expiry, drain, re-register) makes (a) true again.
 //

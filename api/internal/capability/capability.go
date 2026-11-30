@@ -229,6 +229,18 @@ const AdviceClaimFenceV1 = "advice_claim_fence_v1"
 // capability picker.
 const JobRunnerV1 = "job_runner_v1"
 
+// EvalTrialV1 identifies workers supporting the forge-silent eval trial protocol.
+const EvalTrialV1 = "eval_trial_v1"
+
+// EvalGradeV1 identifies workers supporting the isolated eval grade protocol.
+const EvalGradeV1 = "eval_grade_v1"
+
+// EvalGradePairwiseV1 identifies workers that handle the tool-free pairwise protocol.
+const EvalGradePairwiseV1 = "eval_grade_pairwise_v1"
+
+// EvalGradeProviderV1 distinguishes provider-aware graders from native-only graders.
+const EvalGradeProviderV1 = "eval_grade_provider_v1"
+
 // JobFilesV1 is the PROTOCOL capability a worker self-reports (PRD #1909 M1) to declare it
 // understands the job file protocol: input files on the claim, output uploads and the
 // output_files field of submit_job_result. It is the ROLLOUT GATE for new-protocol jobs:
@@ -335,6 +347,14 @@ const CodexProviderV1 = "codex_provider_v1"
 // placeable only on a worker that advertises both.
 const CodexProviderJudgeV1 = "codex_provider_judge_v1"
 
+// CodexProviderCheckerV1 identifies workers whose cross-check runner can run a provider-bound
+// Codex plan or code checker (PRD #4574 M2): a cross_check claim carrying one `provider`
+// binding on the Codex harness. A protocol capability and a NON-BYPASSABLE ClaimRun and
+// placement clause, layered on CodexProviderV1 for kind 'cross_check' only: a worker that has
+// only codex_provider_v1 would run the checker with the vendor checker runner, so a
+// provider-bound Codex checker is claimable and placeable only on a worker that advertises both.
+const CodexProviderCheckerV1 = "codex_provider_checker_v1"
+
 // CrossCheckSemanticPlanV1 identifies workers whose Claude/Codex checker understands the
 // semantic plan-candidate digest and payload (PRD #1230 D2). It is a protocol capability and a
 // hard ClaimRun clause on a plan-stage checker child whose target run is semantic-enrolled; it
@@ -438,13 +458,22 @@ const RecoveryTerminalPreservationV1 = "recovery_terminal_preservation_v1"
 // receives secrets.run_env and secrets.run_env_redact on its claim. A worker that does not report
 // it is never sent either field; a claim that has variables to deliver, or a secret receipt to
 // mask, is requeued instead. A cross-check child receives secrets.run_env_redact only (the lead's
-// secret versions, never run_env) and, on a worker without this capability, ends as
+// secret versions, never run_env) and, on a worker without this capability or RunEnvV2 (which implies it), ends as
 // checker_unavailable when the lead holds secret receipts. The redact maintenance route
 // (GET /api/worker/runs/{id}/run-env-redact) is served to any authenticated worker for the runs it
 // holds or last held, or whose open recovery custody hold it took, and does not check this
 // capability: a worker without it was never sent a value to mask. A run with no governing run
 // (not a lead-lane run and not a cross-check child) answers {protected:false}.
 const RunEnvV1 = "run_env_v1"
+
+// RunEnvV2 (PRD #4416 M4) negotiates user-scope delivery on top of RunEnvV1: a worker that reports
+// it may receive a claim whose secrets.run_env carries user-level variables (scope "user"), the
+// variables of the run owner's account that every repo's runs receive unless a repo variable of the
+// same name shadows them. A worker that reports only RunEnvV1 keeps the repo-scope behaviour and is
+// never sent a user-scope entry: a claim whose effective set holds one is requeued instead. The
+// wider run_env bounds (up to MaxClaimVars entries and MaxClaimValueBytes value bytes per claim,
+// repo plus user scope) apply to claims sent to a worker that reports it.
+const RunEnvV2 = "run_env_v2"
 
 // TemplateEffortV1 (issue #3258) negotiates the per-subagent reasoning effort on claim agents
 // (ClaimAgent.effort). A worker that reports it applies a template's effort pin; the api never
@@ -470,6 +499,7 @@ const FreshResumeV1 = "fresh_resume_v1"
 var protocolVocabulary = map[string]struct{}{
 	TaskReviewSettingsV1:            {},
 	RunEnvV1:                        {},
+	RunEnvV2:                        {},
 	TemplateEffortV1:                {},
 	RecoveryRunOpenHoldsV1:          {},
 	RecoveryTerminalPreservationV1:  {},
@@ -514,6 +544,10 @@ var protocolVocabulary = map[string]struct{}{
 	PlanRevisionRetryV1:             {},
 	AdviceClaimFenceV1:              {},
 	JobRunnerV1:                     {},
+	EvalGradePairwiseV1:             {},
+	EvalGradeV1:                     {},
+	EvalGradeProviderV1:             {},
+	EvalTrialV1:                     {},
 	JobFilesV1:                      {},
 	IsolatedFetchV1:                 {},
 	IsolatedJobV1:                   {},
@@ -528,6 +562,7 @@ var protocolVocabulary = map[string]struct{}{
 	ClaudeProviderJobV1:             {},
 	CodexProviderV1:                 {},
 	CodexProviderJudgeV1:            {},
+	CodexProviderCheckerV1:          {},
 	CrossCheckSemanticPlanV1:        {},
 	CrossCheckOwnerSteeringV1:       {},
 	CompletionSemanticPublicationV1: {},
@@ -544,7 +579,7 @@ var protocolVocabulary = map[string]struct{}{
 
 // protocolOrder fixes FilterProtocol's stable output order (protocolVocabulary is a map,
 // so its own iteration order is not stable). Keep in lockstep with protocolVocabulary.
-var protocolOrder = []string{ProviderPolicyHoldV1, PendingOutcomeScopedClaimV1, ForgeCloneSuccessV1, TaskCheckpointCoordinatesV1, WorkerMemoryPressureV1, WorkerMemoryAuthorityClaimV1, MemoryParkSettlementV1, DindMaintenanceV1, HibernationCachePruneV1, HibernationInventoryV1, CompletionInterlockV1, RecoveryArchiveV1, RecoveryArchiveV2, RecoveryInventoryV1, RecoveryCompletedPublicationV1, RecoveryHeldPublicationV1, RecoveryHeldPublicationV2, RecoveryBindinglessClosedV1, RecoveryRunOpenHoldsV1, RecoveryPrerequisiteClosureV1, RecoveryTerminalPreservationV1, CodexHarnessV1, CodexRuntimeV2, CodexRuntimeV3, CodexRefreshRecoveryV1, CodexAccountParkV1, CodexCustomModelV1, ClaudePhaseModelsV1, CodexPhaseModelsV1, CodexCompletionInterlockV1, CredentialSwitchV1, CredentialSwitchInPlaceV1, CodexCredentialSwitchV1, CodexSwitchStoppedV1, MilestoneReconciliationClaimV1, WallParkV1, ParkRunV1, InputReceiptsV1, InputInclusionV1, GateRevisionV1, PlanRevisionRetryV1, AdviceClaimFenceV1, JobRunnerV1, JobFilesV1, IsolatedFetchV1, IsolatedJobV1, CrossCheckV1, CrossCheckLaneV1, CrossCheckRoundsV1, CrossCheckPinsV1, CrossCheckCodexLeadV1, CrossCheckGatedV1, ClaudeProviderV1, ClaudeProviderJudgeV1, ClaudeProviderJobV1, CodexProviderV1, CodexProviderJudgeV1, CrossCheckSemanticPlanV1, CrossCheckOwnerSteeringV1, CompletionSemanticPublicationV1, CrossCheckCodeV1, CIConfigGuardV1, RepoAgentSourceV1, AgentSourceRequestV1, IssueKeyV1, CIArtifactsV1, PublicationResumeV1, ForgeAPISuccessV1, RunEnvV1, TemplateEffortV1, TaskReviewSettingsV1, FreshResumeV1}
+var protocolOrder = []string{ProviderPolicyHoldV1, PendingOutcomeScopedClaimV1, ForgeCloneSuccessV1, TaskCheckpointCoordinatesV1, WorkerMemoryPressureV1, WorkerMemoryAuthorityClaimV1, MemoryParkSettlementV1, DindMaintenanceV1, HibernationCachePruneV1, HibernationInventoryV1, CompletionInterlockV1, RecoveryArchiveV1, RecoveryArchiveV2, RecoveryInventoryV1, RecoveryCompletedPublicationV1, RecoveryHeldPublicationV1, RecoveryHeldPublicationV2, RecoveryBindinglessClosedV1, RecoveryRunOpenHoldsV1, RecoveryPrerequisiteClosureV1, RecoveryTerminalPreservationV1, CodexHarnessV1, CodexRuntimeV2, CodexRuntimeV3, CodexRefreshRecoveryV1, CodexAccountParkV1, CodexCustomModelV1, ClaudePhaseModelsV1, CodexPhaseModelsV1, CodexCompletionInterlockV1, CredentialSwitchV1, CredentialSwitchInPlaceV1, CodexCredentialSwitchV1, CodexSwitchStoppedV1, MilestoneReconciliationClaimV1, WallParkV1, ParkRunV1, InputReceiptsV1, InputInclusionV1, GateRevisionV1, PlanRevisionRetryV1, AdviceClaimFenceV1, JobRunnerV1, EvalTrialV1, EvalGradeV1, EvalGradePairwiseV1, EvalGradeProviderV1, JobFilesV1, IsolatedFetchV1, IsolatedJobV1, CrossCheckV1, CrossCheckLaneV1, CrossCheckRoundsV1, CrossCheckPinsV1, CrossCheckCodexLeadV1, CrossCheckGatedV1, ClaudeProviderV1, ClaudeProviderJudgeV1, ClaudeProviderJobV1, CodexProviderV1, CodexProviderJudgeV1, CodexProviderCheckerV1, CrossCheckSemanticPlanV1, CrossCheckOwnerSteeringV1, CompletionSemanticPublicationV1, CrossCheckCodeV1, CIConfigGuardV1, RepoAgentSourceV1, AgentSourceRequestV1, IssueKeyV1, CIArtifactsV1, PublicationResumeV1, ForgeAPISuccessV1, RunEnvV1, RunEnvV2, TemplateEffortV1, TaskReviewSettingsV1, FreshResumeV1}
 
 // FilterProtocol returns the members of in that are in the PROTOCOL vocabulary, DROPPING
 // unknowns silently (never an error), deduped, in stable order. It mirrors Filter but

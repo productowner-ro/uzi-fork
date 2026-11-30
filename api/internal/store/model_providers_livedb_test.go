@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/vtmocanu/uzi/api/internal/pgerror"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -143,6 +144,60 @@ func TestModelProviderPruneKeepsRunReferencedRevisionsLiveDB(t *testing.T) {
 	other, _ := newProductUser(ctx, t, pool)
 	if n, err := q.PruneModelProviderRevisions(ctx, store.PruneModelProviderRevisionsParams{ProviderID: p.ID, OwnerUserID: other}); err != nil || n != 0 {
 		t.Fatalf("foreign prune = %d, %v; want 0", n, err)
+	}
+}
+
+func TestEvalReviewerRevisionSurvivesProviderPruneLiveDB(t *testing.T) {
+	for _, tc := range []struct {
+		name, role string
+		shared     bool
+	}{
+		{"owner lead", "lead", false},
+		{"owner cross", "cross", false},
+		{"shared lead", "lead", true},
+		{"shared cross", "cross", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, pool, q := productLiveDB(t)
+			ids := rollbackOwner(ctx, t, pool)
+			const endpoint = "https://gw.example.com/anthropic"
+			var provider store.ModelProvider
+			var prune func() (int64, error)
+			if !tc.shared {
+				provider = newProvider(ctx, t, q, ids.user, "reviewer-prune")
+				if _, err := q.BumpModelProviderRevision(ctx, store.BumpModelProviderRevisionParams{ID: provider.ID, OwnerUserID: ids.user}); err != nil {
+					t.Fatal(err)
+				}
+				prune = func() (int64, error) {
+					return q.PruneModelProviderRevisions(ctx, store.PruneModelProviderRevisionsParams{ProviderID: provider.ID, OwnerUserID: ids.user})
+				}
+			} else {
+				shared, err := q.InsertSharedModelProvider(ctx, store.InsertSharedModelProviderParams{Engine: "claude", Name: "reviewer-prune-" + uuid.NewString()})
+				if err != nil {
+					t.Fatal(err)
+				}
+				provider.ID = shared.ID
+				addRevision(ctx, t, q, provider.ID, 1, endpoint)
+				if _, err := q.BumpSharedModelProviderRevision(ctx, provider.ID); err != nil {
+					t.Fatal(err)
+				}
+				prune = func() (int64, error) { return q.PruneSharedModelProviderRevisions(ctx, provider.ID) }
+			}
+			addRevision(ctx, t, q, provider.ID, 2, endpoint)
+			evalID := uuid.New()
+			mustExec(ctx, t, pool, `INSERT INTO evals (id,owner_user_id,repo_id,idempotency_key,issue_iid,issue_title,issue_body,
+				issue_digest,base_sha,max_trials,admission_summary,grade_config)
+				VALUES ($1,$2,$3,'reviewer-prune',42,'Fixture','',repeat('a',64),repeat('b',40),1,'{}',
+					jsonb_build_object($4::text || '_reviewer', jsonb_build_object('provider',$5::uuid),
+						$4::text || '_provider_revision', 1))`, evalID, ids.user, ids.repo, tc.role, provider.ID)
+			if n, err := prune(); err != nil || n != 0 {
+				t.Fatalf("prune with a reviewer-only reference deleted %d revisions: %v", n, err)
+			}
+			mustExec(ctx, t, pool, "DELETE FROM evals WHERE id=$1", evalID)
+			if n, err := prune(); err != nil || n != 1 {
+				t.Fatalf("prune after reviewer deletion removed %d revisions: %v", n, err)
+			}
+		})
 	}
 }
 
@@ -351,8 +406,8 @@ func TestModelProviderDeleteAndSourceLiveDB(t *testing.T) {
 
 	// Deleting a selected provider is refused by ON DELETE RESTRICT and removes nothing.
 	_, err := q.DeleteModelProvider(ctx, store.DeleteModelProviderParams{ID: p.ID, OwnerUserID: owner})
-	if code, c := pgCodeC(err); code != "23503" || c != "users_claude_provider_fkey" {
-		t.Fatalf("delete of a selected provider = %v (%s %s), want users_claude_provider_fkey", err, code, c)
+	if !pgerror.IsRestrictViolation(err, "users_claude_provider_fkey") {
+		t.Fatalf("delete of a selected provider = %v, want users_claude_provider_fkey RESTRICT violation", err)
 	}
 	var keys int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM user_secrets WHERE provider_id = $1`, p.ID).Scan(&keys); err != nil || keys != 1 {

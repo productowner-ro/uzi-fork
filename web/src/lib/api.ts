@@ -301,6 +301,9 @@ function readCookie(name: string): string | null {
 // still trips it. Clearing the session (not an imperative redirect) is what
 // composes safely. The session probe (api.me) opts out and reports its own 401 to
 // AuthContext, which applies it only if no login, register or logout happened since.
+// The forge-token banner's background read (api.listConnectionsBackground) opts out
+// too: its 401 may belong to a previous account's session and must not sign out a
+// newer one; a real expiry is still caught by every other request.
 type UnauthorizedHandler = () => void;
 let unauthorizedHandler: UnauthorizedHandler | null = null;
 export function setUnauthorizedHandler(
@@ -437,9 +440,11 @@ async function request<T>(
   path: string,
   body?: unknown,
   extraHeaders?: Record<string, string>,
-  // false keeps a 401 out of the global unauthorized handler. Only the session probe
-  // passes it: AuthContext handles the probe's own 401 behind its generation check,
-  // so a probe that started before a login cannot sign that login out (#1991).
+  // false keeps a 401 out of the global unauthorized handler. Two callers pass it: the
+  // session probe (AuthContext handles its own 401 behind a generation check, so a probe
+  // that started before a login cannot sign that login out, #1991) and the forge-token
+  // banner's background read (a background read's 401 must not sign out a possibly
+  // different, newer session; any other request still catches a real expiry, #4817).
   notifyUnauthorized = true,
 ): Promise<T> {
   const headers: Record<string, string> = {};
@@ -1108,10 +1113,39 @@ const realApi = {
       `/repos/${repoId}/env/${encodeURIComponent(name)}`,
     ),
 
+  // User-level run environment variables (PRD #4416 M4): same contract as the repo
+  // calls above, applied to every repo the user owns.
+  listMyEnv: () => request<RunEnvList>("GET", "/me/env"),
+  putMyEnv: (name: string, input: RunEnvWriteInput) =>
+    request<{ variable: RunEnvVar }>(
+      "PUT",
+      `/me/env/${encodeURIComponent(name)}`,
+      input,
+    ),
+  disableMyEnv: (name: string) =>
+    request<{ variable: RunEnvVar }>(
+      "POST",
+      `/me/env/${encodeURIComponent(name)}/disable`,
+    ),
+  enableMyEnv: (name: string) =>
+    request<{ variable: RunEnvVar }>(
+      "POST",
+      `/me/env/${encodeURIComponent(name)}/enable`,
+    ),
+  deleteMyEnv: (name: string) =>
+    request<RunEnvDeleteResult>(
+      "DELETE",
+      `/me/env/${encodeURIComponent(name)}`,
+    ),
+
   // Forge integration.
   forgeConfig: () => request<ForgeConfig>("GET", "/forge/config"),
   listConnections: () =>
     request<{ connections: ForgeConnection[] }>("GET", "/forge/connections"),
+  // The forge-token banner's background read: same data, but a 401 stays out of the
+  // global unauthorized handler (see request's notifyUnauthorized).
+  listConnectionsBackground: () =>
+    request<{ connections: ForgeConnection[] }>("GET", "/forge/connections", undefined, undefined, false),
   // replace=true is the explicit opt-in to rotate an EXISTING connection's
   // credential. Without it the API refuses a create that targets an already
   // connected user + forge type + base URL with 409 forge_connection_exists, so a
@@ -2278,6 +2312,18 @@ const realApi = {
       ...input,
       protocol: input.engine === "codex" ? "openai_responses" : "anthropic_messages",
     }),
+  // Organization key of an operator_key definition (PRD #4540): cookie-only admin writes. Each
+  // answers {provider} (the key itself is never returned); a per_user_key definition is a 409
+  // provider_not_operator_key on those, but a 404 on Test (it only looks up operator definitions).
+  // Test answers {probe} and is rate limited (429, Retry-After).
+  adminPutOperatorKey: (id: string, key: string) =>
+    request<{ provider: AdminSharedProvider }>("PUT", `/admin/providers/${encodeURIComponent(id)}/key`, { key }),
+  adminSetOperatorKeyEnabled: (id: string, enabled: boolean) =>
+    request<{ provider: AdminSharedProvider }>("PATCH", `/admin/providers/${encodeURIComponent(id)}/key/enabled`, { enabled }),
+  adminDeleteOperatorKey: (id: string) =>
+    request<{ provider: AdminSharedProvider }>("DELETE", `/admin/providers/${encodeURIComponent(id)}/key`),
+  adminTestOperatorKey: (id: string) =>
+    request<{ probe: ProviderProbe }>("POST", `/admin/providers/${encodeURIComponent(id)}/test`),
   adminPatchSharedProvider: (id: string, body: { name?: string; model_map?: ProviderModelMap }) =>
     request<{ provider: AdminSharedProvider }>("PATCH", `/admin/providers/${encodeURIComponent(id)}`, body),
   adminRetireSharedProvider: (id: string) =>

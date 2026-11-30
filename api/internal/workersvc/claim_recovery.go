@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"reflect"
 	"strings"
 	"time"
 
@@ -184,6 +185,9 @@ func (s *Service) assembleAndFinishRunClaim(ctx context.Context, wkr store.Worke
 // payload's fresh_resume object and turns every assembly refusal in finishRunClaimTx into a refusal of
 // that transfer.
 func (s *Service) assembleAndFinishRunClaimRef(ctx context.Context, wkr store.Worker, run store.Run, recoveryCapable bool, ref *MemoryParkReference, fresh *store.RunFreshResume) (*ClaimPayload, error) {
+	if run.Kind == runkind.EvalGrade {
+		return s.assembleGradeClaim(ctx, wkr, run)
+	}
 	if h := s.claimHooks; h != nil && h.beforeAssembly != nil {
 		h.beforeAssembly(ctx, run)
 	}
@@ -227,7 +231,7 @@ func (s *Service) finishRunClaim(ctx context.Context, run store.Run, payload *Cl
 	// classification, like errCredentialDisabled: it parks the run for the owner
 	// (except a provider judge, which finishRunClaimTx fails terminally, PRD #4322 D-G).
 	_, providerRefused := isProviderClaimRefusal(assemblyErr)
-	if assemblyErr != nil && !transient && !claimAssemblyTerminal(assemblyErr) &&
+	if run.Kind != runkind.EvalTrial && assemblyErr != nil && !transient && !claimAssemblyTerminal(assemblyErr) &&
 		!errors.Is(assemblyErr, errCredentialDisabled) && !errors.Is(assemblyErr, errRunOverrideUnavailable) && !providerRefused &&
 		!errors.Is(assemblyErr, errRunEnvHistoryUnavailable) {
 		return nil, assemblyErr
@@ -298,20 +302,31 @@ func isClaudeCheckerChild(run store.Run) bool {
 	return run.Kind == runkind.CrossCheck && run.Harness == harnessClaude
 }
 
-// claudeCheckerClaimError maps a Claude cross-check child's assembly-time credential
-// failure to the bare errCheckerPinUnavailable sentinel (PRD #2460, acceptance 4), so the
+// isProviderCheckerChild reports a provider-bound cross-check child (PRD #4574 M2). Like a Claude
+// checker it decides its check at claim time instead of parking on a binding that may never recover.
+func isProviderCheckerChild(run store.Run) bool {
+	return run.Kind == runkind.CrossCheck && providerBoundRun(run)
+}
+
+// claudeCheckerClaimError maps a checker child's (Claude or provider-bound) assembly-time
+// credential failure to the bare errCheckerPinUnavailable sentinel (PRD #2460, acceptance 4), so the
 // lead-first path decides failed/checker_unavailable instead of the child waiting on a
 // credential that may never come. errAutoPoolEmpty counts: it means "nothing pooled to
 // spend", and the auto lane never spends the owner's non-pooled default (secretchoice.go
-// autoChoice), so waiting for a check that has a deadline serves nothing. errVaultLocked
+// autoChoice), so waiting for a check that has a deadline serves nothing. A provider checker
+// child also maps a providerClaimRefusal (revoked or rotated binding), which would otherwise park
+// it; errProviderLaneClaimRefused already wraps errCredentialUnavailable. errVaultLocked
 // is NOT mapped: a locked vault is transient and a later claim may succeed. The sentinel
 // carries no credential detail. The finalizer selects the stage-specific failure
 // reason; the sentinel retains its legacy plan text. Other run shapes return err unchanged.
 func claudeCheckerClaimError(run store.Run, err error) error {
-	if err == nil || !isClaudeCheckerChild(run) || errors.Is(err, errVaultLocked) || errors.Is(err, store.ErrVaultSealStale) {
+	if err == nil || (!isClaudeCheckerChild(run) && !isProviderCheckerChild(run)) || errors.Is(err, errVaultLocked) || errors.Is(err, store.ErrVaultSealStale) {
 		return err
 	}
 	if errors.Is(err, errCredentialUnavailable) || errors.Is(err, errCredentialDisabled) || errors.Is(err, errAutoPoolEmpty) {
+		return errCheckerPinUnavailable
+	}
+	if _, ok := isProviderClaimRefusal(err); ok && isProviderCheckerChild(run) {
 		return errCheckerPinUnavailable
 	}
 	return err
@@ -327,6 +342,33 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		return nil, "", err
 	}
 	defer func() { _ = q.Rollback(ctx) }()
+	var evalClaim lockedEvalTrial
+	if run.Kind == runkind.EvalTrial {
+		live, ok := q.(pgxClaimFinishTx)
+		if !ok {
+			return nil, "", errClaimRecoveryNoTx
+		}
+		// Secret mutators take the owner lock before worker and run rows.
+		if !providerBoundRun(run) {
+			if err := store.LockSecretMutationShared(ctx, live.tx, run.UserID); err != nil {
+				return nil, "", err
+			}
+		}
+		worker, err := live.GetWorkerForUpdate(ctx, identity.workerID)
+		if err != nil {
+			return nil, "", err
+		}
+		evalClaim, err = lockEvalTrial(ctx, live.Queries, worker, run.ID)
+		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, ErrRunNotOwned) {
+			return nil, "", nil
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		if !evalClaim.active() || evalClaim.run.Status != "claimed" {
+			return nil, "", nil
+		}
+	}
 	if len(run.CheckpointCoordinates) > 0 {
 		live, ok := q.(pgxClaimFinishTx)
 		if !ok {
@@ -355,7 +397,7 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 	var checkerLead store.Run
 	var checkerStage string
 	var checkerQueries *store.Queries
-	if run.Kind == runkind.CrossCheck && (errors.Is(assemblyErr, errCheckerPinUnavailable) || isClaudeCheckerChild(run)) {
+	if run.Kind == runkind.CrossCheck && (errors.Is(assemblyErr, errCheckerPinUnavailable) || isClaudeCheckerChild(run) || isProviderCheckerChild(run)) {
 		live, ok := q.(pgxClaimFinishTx)
 		if !ok {
 			return nil, "", errClaimRecoveryNoTx
@@ -435,6 +477,40 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 	if locked.CodexClaimEpoch != epoch || !bytes.Equal(locked.CodexCapHash, hash) {
 		return nil, "", nil // superseded mint; never settle a newer claim's custody
 	}
+	if run.Kind == runkind.EvalTrial {
+		live := q.(pgxClaimFinishTx)
+		expired, err := evalTrialExpired(ctx, live.tx, evalClaim.trial)
+		if err != nil {
+			return nil, "", err
+		}
+		if expired {
+			return s.finishEvalClaimRefusal(ctx, live, evalClaim, evalWallExceeded, "agent_failure")
+		}
+		frozen, _, err := evalSettingsForClaim(ctx, live.Queries, locked)
+		if errors.Is(err, ErrEvalConfigurationInvalidated) || errors.Is(assemblyErr, ErrEvalConfigurationInvalidated) ||
+			(err == nil && payload != nil && !reflect.DeepEqual(frozen, payload.evalSettings)) {
+			return s.invalidateEvalClaim(ctx, live, evalClaim, EvalConfigurationInvalidated, "provisioning_failed")
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		if !providerBoundRun(run) {
+			err := checkEvalVendorClaim(ctx, live.Queries, locked)
+			if errors.Is(err, errEvalVendorBindingStale) {
+				return s.invalidateEvalClaim(ctx, live, evalClaim, err.Error(), "credential_unavailable")
+			}
+			if err != nil {
+				return nil, "", err
+			}
+		} else if err := checkEvalProviderClaim(ctx, live.Queries, locked); err != nil {
+			if errors.Is(err, ErrEvalConfigurationInvalidated) {
+				return s.invalidateEvalClaim(ctx, live, evalClaim, EvalConfigurationInvalidated, "credential_unavailable")
+			}
+			return nil, "", err
+		}
+
+	}
+
 	// Issue #4689: a transient forge guardrail block of an already-released claim has nothing to
 	// settle (the sweeper or a report already ended this claim). Idle before any write, where the
 	// terminal arm would have failed to match and rolled back.
@@ -492,12 +568,21 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		if reason != "" {
 			providerRefusal = &providerClaimRefusal{Reason: reason}
 			payload, assemblyErr = nil, providerRefusal
+			if isProviderCheckerChild(run) {
+				// PRD #4574 M2: a provider checker child never parks. The binding changed after
+				// assembly: decide the check unavailable under the lead lock already held, deliver
+				// nothing, and clear providerRefusal (the park arm below keys on it).
+				payload, assemblyErr, providerRefusal = nil, errCheckerPinUnavailable, nil
+			}
 		}
 	}
-	// PRD #4322 D-G and M1b: a provider JUDGE or JOB never parks (a job never waits, PRD #1908 D-E).
+	// Provider-bound judges, jobs and eval trials settle refusals without parking.
 	// Its refusal (from assembly, or found by the locked re-check above) settles terminally through
 	// the generic FailClaimAssemblyExact arm below, with fail_origin credential_unavailable and the
 	// refusal reason as the typed failure_reason.
+	if providerRefusal != nil && run.Kind == runkind.EvalTrial {
+		return s.invalidateEvalClaim(ctx, q.(pgxClaimFinishTx), evalClaim, providerRefusal.Error(), "credential_unavailable")
+	}
 	if providerRefusal != nil && (run.Kind == runkind.Judge || run.Kind == runkind.Job) {
 		assemblyErr = fmt.Errorf("%w: %w", errCredentialUnavailable, providerRefusal)
 		payload, providerRefusal = nil, nil
@@ -603,7 +688,7 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 	}
 	// PRD #4416 M2: recompute both run-environment lists under the owner's users row and compare
 	// them with the assembly snapshot. Any change (create, rotation, delete, disable, enable), or
-	// a non-empty set on a worker without run_env_v1, returns the run to queued with nothing
+	// a non-empty set on a worker without run_env_v1 (or a user-scope variable on one without run_env_v2), returns the run to queued with nothing
 	// delivered; a receipted version that went missing parks it.
 	//
 	// The lock is FOR KEY SHARE NOWAIT (order worker -> run -> users), taken as late as possible
@@ -721,6 +806,15 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 			}
 			return payload, "", nil
 		}
+	}
+
+	if run.Kind == runkind.EvalTrial {
+		if errors.Is(decision, errToolPackagesRejected) || errors.Is(decision, errCredentialUnavailable) ||
+			errors.Is(decision, errCredentialDisabled) || errors.Is(decision, errRunOverrideUnavailable) ||
+			errors.Is(decision, errClaimTooLarge) {
+			return s.invalidateEvalClaim(ctx, q.(pgxClaimFinishTx), evalClaim, decision.Error(), origin)
+		}
+		return s.finishEvalClaimRefusal(ctx, q.(pgxClaimFinishTx), evalClaim, decision.Error(), origin)
 	}
 
 	expected := 0

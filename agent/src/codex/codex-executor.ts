@@ -70,7 +70,7 @@ import path from "node:path";
 import { ATTEMPT_ID_RE, cloneKeyOf } from "../attempt-path.js";
 import { BROWSER_DISCOVERY_ENV } from "../browser-env.js";
 import type { SdkAttemptEnv } from "../sdk-env.js";
-import { goConcurrencyEnv } from "../go-concurrency.js";
+import { applyGoMemLimitDefault, goConcurrencyEnv } from "../go-concurrency.js";
 import { foldRunEnv, runEnvDropText, runEnvInjectedSet, type RunEnvInjectedSet, type RunEnvInjection } from "../run-env-inject.js";
 import { buildRunEnvBlock } from "../run-env-prompt.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -764,6 +764,7 @@ export class CodexAdviceCredentialBridge {
     runId: string,
     client: Pick<WorkerClient, "releaseCodex" | "refreshCodex">,
     binding: CodexExecutionAuthority,
+    private readonly releasedEvalGrade = false,
   ) {
     this.runId = runId;
     this.client = client;
@@ -789,6 +790,10 @@ export class CodexAdviceCredentialBridge {
     if (this.binding.authMode === "provider") {
       signal?.throwIfAborted();
       return this.binding.providerBinding.credential;
+    }
+    if (this.releasedEvalGrade) {
+      signal?.throwIfAborted();
+      return this.binding.accessToken;
     }
     const expected = this.binding.authMode === "subscription"
       ? {
@@ -817,6 +822,7 @@ export class CodexAdviceCredentialBridge {
    *  SUBSCRIPTION ONLY — an api_key credential fails CLOSED. The operation id is minted
    *  lazily on the first call and RETAINED across retries. */
   async refresh(signal?: AbortSignal): Promise<string> {
+    if (this.releasedEvalGrade) throw new Error("eval grade Codex refresh disabled");
     if (this.binding.authMode !== "subscription") {
       throw new Error(`codex advice refresh is not permitted for an ${this.binding.authMode} credential`);
     }
@@ -1569,6 +1575,8 @@ export interface CodexAdviceHarnessBuildParams {
   /** PRD #2603: "deny" makes the call's app-server refresh bridge fail instead of calling
    *  refreshCodex, for callers sharing the run's credential (Now, intent and plan summaries). */
   readonly refresh?: "deny";
+  /** The grade release was fenced immediately before this one tool-free call. */
+  readonly releasedEvalGrade?: true;
   /** Issue #3248 M3: called when the deny bridge refuses a refresh the app-server requested
    *  during this call (only with `refresh: "deny"`). The model pass reads it as a typed flag. */
   readonly onRefreshDenied?: () => void;
@@ -1598,22 +1606,25 @@ export function makeProductionCodexAdviceHarnessFactory(
     adviceRootTestSeams?: ProductionAdviceRootTestSeams } = {},
 ): CodexAdviceHarnessFactory {
   return async (params: CodexAdviceHarnessBuildParams): Promise<CodexAdviceHarness> => {
-    const { runId, binding, signal, refresh, onRefreshDenied } = params;
+    const { runId, binding, signal, refresh, releasedEvalGrade, onRefreshDenied } = params;
+    if (releasedEvalGrade && (refresh !== "deny" || binding.authMode === "provider")) {
+      throw new Error("invalid native eval grade advice authority");
+    }
     const log = params.log ?? baseLog;
     const ownership = summaryOwnership.get(params);
     ownership?.guard();
     // Retain the owner's scope before credential release can yield. A delayed advice
     // launch must still observe root closure, rather than create a fresh unbound scope.
-    const scope = binding.authMode === "subscription"
+    const scope = binding.authMode === "subscription" && !releasedEvalGrade
       ? acquireCodexOperationScope(client, runId, params.claimGeneration ?? 0, {}, undefined, undefined, log, codexOperationAuthorityIdentity(binding.capability)) : undefined;
     const close = (): void => { signal?.removeEventListener("abort", close); scope?.close(); };
     signal?.addEventListener("abort", close, { once: true });
     if (signal?.aborted) close();
     try {
-      const bridge = new CodexAdviceCredentialBridge(runId, client, binding);
+      const bridge = new CodexAdviceCredentialBridge(runId, client, binding, releasedEvalGrade);
       const launchRoot = deps.launchRoot ?? makeProductionLaunchAdviceRoot(homeRoot, binding.authMode, log, ownership, deps.adviceRootTestSeams);
       return await makeCodexAdviceHarness(bridge, CODEX_PRODUCTION_PROVIDER, launchRoot, log, signal, refresh, ownership,
-        binding.authMode === "subscription" ? client.codexAdmissionReporter?.(runId, params.claimGeneration) : undefined,
+        binding.authMode === "subscription" && !releasedEvalGrade ? client.codexAdmissionReporter?.(runId, params.claimGeneration) : undefined,
         scope ? () => ({ prepare: (signal, check) => scope.prepare("advice", signal, () => { ownership?.guard(); check(); }), close }) : undefined,
         onRefreshDenied, binding.authMode === "provider" ? binding.providerBinding : undefined, deps.codexExtraCa);
     } catch (error) { close(); throw error; }
@@ -6040,6 +6051,9 @@ export class CodexExecutor implements Executor {
         DEFAULT_COMMAND_WALL_MS,
         LONG_COMMAND_WALL_MS,
         capturedMemory,
+        // Issue #4416: the run home's `.docker` is granted to model commands so a Docker login
+        // persists across them. Never to a cross-check run, the fileop root or a boundary process.
+        runDockerConfigDir(ctx.kind as string | undefined, this.homeRoot),
       );
       const spawnCommand: SpawnCommandSeam = (argv, spawnOpts) => this.lifetime.admit(() => baseSpawnCommand(argv, { ...spawnOpts, env: commandEnv }));
       // Issue #1598: least privilege: the fileop helper never runs Go or npm, so it gets no
@@ -6964,6 +6978,11 @@ export class CodexExecutor implements Executor {
           if (ctx.cancelRequested?.()) throw new Error(REASON_CANCEL);
           const reason = this.pendingInterruption(ctx, pauseNow, wall);
           if (reason !== undefined) err = new CodexTurnTripError(reason, pauseNow.capture());
+          else if (ctx.waitForEvalLimit && !idleOperation) {
+            await ctx.waitForEvalLimit(caught);
+            resumeId = harness.rootThreadId ?? resumeId;
+            continue turnLoop;
+          }
         }
         // Issue #2099: a transient PROVIDER failure (closed classification, never message text) is
         // retried in the same thread, a bounded number of times, then escalates as
@@ -8470,6 +8489,12 @@ async function launchRegisteredEffectRoot(
   return { handle, root };
 }
 
+/** Issue #4416: the Docker client config directory granted to a run's model commands: the run
+ *  home's `.docker`, except for a cross-check run, which is never granted one. */
+export function runDockerConfigDir(kind: string | undefined, homeRoot: string): string | undefined {
+  return kind === "cross_check" ? undefined : path.join(homeRoot, ".docker");
+}
+
 /** Build the fixed argv for the root-owned Landlock wrapper used by uid 10003.
  * Landlock allowlists only this run's worktree, its random private tmp and
  * read-only system/toolchain paths, so sibling `/data`, `/run`, `/proc` and `/tmp`
@@ -8484,10 +8509,21 @@ async function launchRegisteredEffectRoot(
  * lands AFTER `--` and the Go sandbox reads it as part of the child, never as the
  * mode.
  *
+ * `dockerConfigDir` (issue #4416) emits `--docker-config <dir>` after the cache flag and before
+ * `--mode`. It must be an absolute, clean path whose last element is `.docker` (the run home's
+ * Docker config directory); the sandbox creates and Landlock-grants exactly it, or degrades
+ * without it. Only model commands of a non-cross-check run pass it.
+ *
  * `nullStdin` emits `--stdin null` after `--mode` (also before `--`), giving the command an
  * empty stdin. Only model-authorized commands set it: their inherited stdin is a pipe nobody
  * writes or closes, so `rg PATTERN` or `cat` would block until the wall deadline. The fileop
  * root and boundary processes (git `index-pack --stdin`) leave it unset and keep their stdin. */
+export interface CommandSandboxOptions {
+  cacheDir?: string;
+  nullStdin?: boolean;
+  dockerConfigDir?: string;
+}
+
 export function commandSandboxArgv(
   worktreePath: string,
   cwd: string,
@@ -8495,8 +8531,7 @@ export function commandSandboxArgv(
   args: readonly string[],
   privateTmp: string,
   mode: CommandSandboxMode,
-  cacheDir?: string,
-  nullStdin?: boolean,
+  { cacheDir, nullStdin, dockerConfigDir }: CommandSandboxOptions = {},
 ): string[] {
   const worktree = path.resolve(worktreePath);
   const workCwd = path.resolve(cwd);
@@ -8510,11 +8545,16 @@ export function commandSandboxArgv(
   if (cacheDir !== undefined && (path.dirname(cacheDir) !== CODEX_COMMAND_CACHE_ROOT || path.resolve(cacheDir) !== cacheDir)) {
     throw new TrustedExecutionRefusal("command cache must be a clean child of the command cache root");
   }
+  if (dockerConfigDir !== undefined
+    && (!path.isAbsolute(dockerConfigDir) || path.resolve(dockerConfigDir) !== dockerConfigDir || path.basename(dockerConfigDir) !== ".docker")) {
+    throw new TrustedExecutionRefusal("command docker config must be a clean absolute path named .docker");
+  }
   return [
     "--root", worktree,
     "--tmp", privateTmp,
     "--cwd", workCwd,
     ...(cacheDir === undefined ? [] : ["--cache", cacheDir]),
+    ...(dockerConfigDir === undefined ? [] : ["--docker-config", dockerConfigDir]),
     "--mode", mode,
     ...(nullStdin === true ? ["--stdin", "null"] : []),
     "--", command, ...args,
@@ -8532,7 +8572,8 @@ export function commandSandboxArgv(
  *     displace or drop the boundary dirs (the fixed prefix always wins on a collision).
  *   - the OTHER allowlisted vars (NIX_SSL_CERT_FILE / LOCALE_ARCHIVE) are folded in.
  *   - an optional startup-resolved Docker host is set after the toolEnv fold.
- *   - the worker's optional Go concurrency defaults (GOFLAGS=-p=N, GOMAXPROCS=N; issue #3382)
+ *   - the worker's optional Go concurrency defaults (GOFLAGS=-p=N, GOMAXPROCS=N; issue #3382) and
+ *     GOMEMLIMIT (WORKER_GO_MEMLIMIT; an injected run variable named GOMEMLIMIT wins over it)
  *     are set after the fold; absent settings add no key.
  *   - a `toolEnv` entry can NEVER overwrite a boundary literal (PATH/TMPDIR/LANG/HOME) or a
  *     PROTECTED_ENV_KEYS member — {@link COMMAND_ENV_PROTECTED_KEYS} unions both, because
@@ -8562,12 +8603,14 @@ export function buildCommandEnv(
   const env = commandPreFoldEnv(tmpdir, toolEnv);
   // PRD #4416 M2: the run's user variables, lowest precedence: after the tool profile, before every
   // worker-set key below, and never a protected key or git config carrier.
-  foldRunEnv(env, runEnv, isCommandRunEnvProtected);
+  const injectedRunEnv = foldRunEnv(env, runEnv, isCommandRunEnvProtected);
   // PRD #4416 M2: the worker-set keys below overwrite a user variable of the same name silently (no
   // drop event); every such key is also denied by name (RUN_ENV_DENIED_NAMES / prefixes), so a user
-  // variable never reaches this point under it.
+  // variable never reaches this point under it. The one exception is GOMEMLIMIT: it is not denied, and
+  // the worker default yields to an injected run variable of that name.
   // Issue #3382: the worker's optional Go build concurrency defaults, applied after the fold.
   Object.assign(env, goConcurrencyEnv());
+  applyGoMemLimitDefault(env, injectedRunEnv);
   if (dockerHost !== undefined) env.DOCKER_HOST = dockerHost;
   if (browserDiscovery) Object.assign(env, BROWSER_DISCOVERY_ENV);
   return env;
@@ -8688,8 +8731,7 @@ function commandEffectSpec(
   args: readonly string[],
   env: NodeJS.ProcessEnv,
   mode: CommandSandboxMode,
-  cacheDir?: string,
-  nullStdin?: boolean,
+  { cacheDir, nullStdin, dockerConfigDir }: CommandSandboxOptions = {},
 ): CodexEffectLaunchSpec {
   const cleanupToken = randomUUID();
   const privateTmp = `/tmp/uzi-codex-command-${cleanupToken}`;
@@ -8698,6 +8740,10 @@ function commandEffectSpec(
   // one they are removed, so a command never names a cache the sandbox did not grant.
   const commandEnv: NodeJS.ProcessEnv = { ...env };
   for (const key of Object.keys(commandEnv)) if (isCommandCacheEnvKey(key)) delete commandEnv[key];
+  // Issue #4416: DOCKER_CONFIG is likewise owned here: always stripped from the copied
+  // variables, then set to the run's granted `.docker` only when one is passed.
+  delete commandEnv.DOCKER_CONFIG;
+  if (dockerConfigDir !== undefined) commandEnv.DOCKER_CONFIG = dockerConfigDir;
   if (cacheDir !== undefined) {
     commandEnv.GOMODCACHE = `${cacheDir}/gomod`;
     commandEnv.GOCACHE = `${cacheDir}/gocache`;
@@ -8706,7 +8752,7 @@ function commandEffectSpec(
   return {
     identity: "command",
     command: COMMAND_SANDBOX_BIN,
-    args: commandSandboxArgv(worktreePath, cwd, command, args, privateTmp, mode, cacheDir, nullStdin),
+    args: commandSandboxArgv(worktreePath, cwd, command, args, privateTmp, mode, { cacheDir, nullStdin, dockerConfigDir }),
     cwd: worktreePath,
     env: { ...commandEnv, HOME: privateTmp, TMPDIR: privateTmp },
     supervisorBin: SUPERVISOR_BIN,
@@ -8736,6 +8782,7 @@ export function makeDefaultSpawnCommand(
   wallMs: number = DEFAULT_COMMAND_WALL_MS,
   longWallMs: number = LONG_COMMAND_WALL_MS,
   capturedMemory?: CapturedMemoryContext,
+  dockerConfigDir?: string,
 ): SpawnCommandSeam {
   return async (argv, opts): Promise<SpawnCommandResult> => {
       const effectiveWallMs = opts.long_running === true ? longWallMs : wallMs;
@@ -8771,7 +8818,7 @@ export function makeDefaultSpawnCommand(
       const launched = await launchRegisteredEffectRoot(
         registry,
         boundedLaunch,
-        commandEffectSpec(worktreePath, opts.cwd ?? worktreePath, cmd ?? "/bin/sh", rest, opts.env ?? commandEnv, mode, withCache.dir, true),
+        commandEffectSpec(worktreePath, opts.cwd ?? worktreePath, cmd ?? "/bin/sh", rest, opts.env ?? commandEnv, mode, { cacheDir: withCache.dir, nullStdin: true, dockerConfigDir }),
         reapDeadlineMs,
         "command",
         log,
@@ -8945,7 +8992,7 @@ function makeBoundaryProcessSpawner(
     let handle: CodexRootHandle;
     try {
       const spec: CodexEffectLaunchSpec = request.identity === "command"
-        ? commandEffectSpec(request.cwd, request.cwd, command, args, request.env, mode, withCache.dir)
+        ? commandEffectSpec(request.cwd, request.cwd, command, args, request.env, mode, { cacheDir: withCache.dir })
         : {
             identity: "worker_pat",
             command,

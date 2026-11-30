@@ -12,9 +12,9 @@
 #     quota that lets four workers through here.
 #
 # Spins up a THROWAWAY Postgres, points UZI_TEST_DATABASE_URL at it, applies the
-# real goose migrations, seeds fixtures, and runs every *LiveDB test in the eleven
-# packages that carry one (store, handler, forgesvc, schedsvc, workersvc, recovery, poller,
-# hostedsvc, issuetrackersvc, runlifecycle, weeklywarn -- the ALL_PKGS list below). ci.yml splits that list across two jobs with UZI_STORE_IT_GROUP:
+# real goose migrations, seeds fixtures, and runs every *LiveDB test in the thirteen
+# packages that carry one (store, handler, forgesvc, evalsvc, schedsvc, workersvc, recovery, poller,
+# hostedsvc, issuetrackersvc, runlifecycle, weeklywarn, analyticsprecompute -- the ALL_PKGS list below). ci.yml splits that list across two jobs with UZI_STORE_IT_GROUP:
 # `task test:livedb-workersvc` and `task test:codex-refresh-lostreply-e2e` (group rest);
 # `test-api-store-it` requires both.
 # Isolated: unique container + published loopback port, torn down on exit; never
@@ -35,7 +35,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NAME="uzi-store-it-$$"
 PORT="$(( 20000 + (RANDOM % 20000) ))"
 PGPASS="$(openssl rand -hex 16)"
-PGIMAGE="${UZI_STORE_IT_PG_IMAGE:-postgres:17}"
+PGIMAGE="${UZI_STORE_IT_PG_IMAGE:-postgres:18.7}"
 # How long to wait for the throwaway Postgres to accept connections. Widened from
 # a hard-coded 30 (issue #171): on a daemon busy with mutation containers, 30s
 # timed out and produced a RUN=0 PASS=0 FAIL=0 log that reads exactly like the
@@ -57,6 +57,7 @@ ALL_PKGS=(
   ./internal/store/...
   ./internal/handler/...
   ./internal/forgesvc/...
+  ./internal/evalsvc/...
   ./internal/schedsvc/...
   ./internal/workersvc/...
   ./internal/recovery/...
@@ -65,6 +66,7 @@ ALL_PKGS=(
   ./internal/issuetrackersvc/...
   ./internal/runlifecycle/...
   ./internal/weeklywarn/...
+  ./internal/analyticsprecompute/...
 )
 if [ -z "${UZI_STORE_IT_GROUP+set}" ]; then
   PKGS=("${ALL_PKGS[@]}")

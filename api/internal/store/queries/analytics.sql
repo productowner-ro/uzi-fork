@@ -13,17 +13,21 @@
 SELECT name::text AS name FROM pg_catalog.pg_timezone_names ORDER BY name COLLATE "C";
 
 -- name: AnalyticsOwnerRepoOptions :many
--- Repos on the caller's connections. LIMIT 201 lets the caller serve 200 and flag truncation.
+-- Repos on the caller's connections that have at least one run by the caller, at any time and of
+-- any kind. LIMIT 201 lets the caller serve 200 and flag truncation.
 SELECT r.id, r.path_with_namespace
 FROM repos r
 JOIN forge_connections c ON c.id = r.connection_id
 WHERE c.user_id = @user_id::uuid
+  AND EXISTS (SELECT 1 FROM runs ru WHERE ru.repo_id = r.id AND ru.user_id = @user_id::uuid)
 ORDER BY r.path_with_namespace COLLATE "C", r.id
 LIMIT 201;
 
 -- name: AnalyticsAllRepoOptions :many
+-- Repos with at least one run, at any time and of any kind. Same LIMIT 201 truncation contract.
 SELECT r.id, r.path_with_namespace
 FROM repos r
+WHERE EXISTS (SELECT 1 FROM runs ru WHERE ru.repo_id = r.id)
 ORDER BY r.path_with_namespace COLLATE "C", r.id
 LIMIT 201;
 
@@ -306,10 +310,25 @@ cache_cur AS (
            jsonb_build_object('metered', count(DISTINCT x.run_id) FILTER (WHERE x.usage_status = 'metered'), 'subscription', count(DISTINCT x.run_id) FILTER (WHERE x.usage_status = 'subscription'), 'unreported', count(DISTINCT x.run_id) FILTER (WHERE x.usage_status = 'unreported'), 'missing', count(DISTINCT x.run_id) FILTER (WHERE x.usage_status = 'missing'), 'incomplete', count(DISTINCT x.run_id) FILTER (WHERE x.usage_status <> 'metered') > 0) AS disclosure
     FROM rfb x WHERE x.win = 'cur'
 ),
+-- Identity fields (issue_iid, issue_title, mr_iid) are looked up after the LIMIT
+-- (at most 10 primary-key probes) so the materialized rfb cohort stays narrow.
+-- Disclosure: a revealed repo shows all three, no_repo shows the title only,
+-- inaccessible_repo shows none. mr_iid_out is separate from run_fold's mr_iid,
+-- which feeds pr_agg and the merged witness and must stay plain runs.mr_iid (#4776).
 top_runs AS (
-    SELECT x.* FROM rfb x WHERE x.win = 'cur'
-    ORDER BY x.cost DESC, x.created_at DESC, x.run_id
-    LIMIT 10
+    SELECT t.*,
+           CASE WHEN t.repo_id_out IS NOT NULL THEN COALESCE(ri.issue_iid, ri.continued_issue_iid) END AS issue_iid_out,
+           CASE WHEN t.repo_key <> 'inaccessible_repo' THEN ri.issue_title END AS issue_title_out,
+           CASE WHEN t.repo_id_out IS NOT NULL THEN COALESCE(t.mr_iid, CASE WHEN t.kind = 'ci_fix' THEN ri.ci_fix_mr_iid END) END AS mr_iid_out
+    FROM (
+        SELECT x.* FROM rfb x WHERE x.win = 'cur'
+        ORDER BY x.cost DESC, x.created_at DESC, x.run_id
+        LIMIT 10
+    ) t
+    LEFT JOIN LATERAL (
+        SELECT r.issue_iid, r.continued_issue_iid, r.issue_title, r.ci_fix_mr_iid
+        FROM runs r WHERE r.id = t.run_id OFFSET 0
+    ) ri ON true
 ),
 pr_agg AS (
     SELECT rf.repo_id, rf.mr_iid, bool_or(rf.witnessed) AS wit,
@@ -552,7 +571,7 @@ SELECT jsonb_build_object(
             'cost', t.cost::numeric(24,6)::text,
             'input_tokens', t.input_tokens::bigint, 'cache_read_tokens', t.cache_read_tokens::bigint,
             'cache_creation_tokens', t.cache_creation_tokens::bigint, 'output_tokens', t.output_tokens::bigint,
-            'repo_key', t.repo_key, 'repo_id', t.repo_id_out, 'repo_path', t.repo_path_out,
+            'repo_key', t.repo_key, 'repo_id', t.repo_id_out, 'repo_path', t.repo_path_out, 'issue_iid', t.issue_iid_out, 'issue_title', t.issue_title_out, 'mr_iid', t.mr_iid_out,
             'user_id', t.user_id, 'user_email', t.email)
             ORDER BY t.cost DESC, t.created_at DESC, t.run_id)
         FROM top_runs t), '[]'::jsonb),
@@ -577,6 +596,14 @@ SELECT jsonb_build_object(
 -- Every range comes from the parameters (half-open: start <= created_at < end); there is no
 -- calendar arithmetic here. Dollars are emitted as numeric strings, ratios as JSON numbers,
 -- timestamps as UTC strings so the document does not depend on the session TimeZone.
+-- all-only: Issue #4700: model_fold has two branches in THIS statement only (the owner statement
+-- all-only: keeps the live fold; ADR-1184 D1 keeps the two statements separate). A terminal run
+-- all-only: whose run_usage_fold_state row is fresh (stale = false) reads its stored
+-- all-only: run_usage_model_folds rows (a fresh state with zero rows is a legitimately empty fold:
+-- all-only: the LEFT JOIN yields one NULL-model row, as the live LEFT JOIN LATERAL does for a run
+-- all-only: with no usage). Every other run (no state row, stale, or not terminal) is folded live
+-- all-only: from run_usage_model_totals. The branches are disjoint, so a run is counted once, and
+-- all-only: both select the same column types (the folds table and the view: bigint x4, numeric, text).
 WITH
 prm AS (SELECT @now::timestamptz AS now_ts),
 bk AS (
@@ -615,6 +642,19 @@ model_fold AS MATERIALIZED (
         OFFSET 0
     ) m ON true
     WHERE c.kind <> 'chat'
+      AND NOT (c.status IN ('completed', 'failed', 'cancelled') AND EXISTS (SELECT 1 FROM run_usage_fold_state fs WHERE fs.run_id = c.id AND NOT fs.stale))  -- all-only
+    UNION ALL  -- all-only
+    SELECT c.id, mm.model, mm.input_tokens, mm.cache_read_tokens, mm.cache_creation_tokens,  -- all-only
+           mm.output_tokens, mm.cost_usd, mm.cost_status  -- all-only
+    -- all-only: Compute stored-fold membership as a set before joining the model rows.
+    -- all-only: A direct join can rescan a small state table once per cohort row.
+    FROM (  -- all-only
+        SELECT c.id FROM cohort c  -- all-only
+        WHERE c.kind <> 'chat' AND c.status IN ('completed', 'failed', 'cancelled')  -- all-only
+        INTERSECT  -- all-only
+        SELECT fs.run_id FROM run_usage_fold_state fs WHERE NOT fs.stale  -- all-only
+    ) c  -- all-only
+    LEFT JOIN run_usage_model_folds mm ON mm.run_id = c.id  -- all-only
 ),
 merged_witness AS MATERIALIZED (
     SELECT DISTINCT w.repo_id, w.mr_iid
@@ -810,10 +850,25 @@ cache_cur AS (
            jsonb_build_object('metered', count(DISTINCT x.run_id) FILTER (WHERE x.usage_status = 'metered'), 'subscription', count(DISTINCT x.run_id) FILTER (WHERE x.usage_status = 'subscription'), 'unreported', count(DISTINCT x.run_id) FILTER (WHERE x.usage_status = 'unreported'), 'missing', count(DISTINCT x.run_id) FILTER (WHERE x.usage_status = 'missing'), 'incomplete', count(DISTINCT x.run_id) FILTER (WHERE x.usage_status <> 'metered') > 0) AS disclosure
     FROM rfb x WHERE x.win = 'cur'
 ),
+-- Identity fields (issue_iid, issue_title, mr_iid) are looked up after the LIMIT
+-- (at most 10 primary-key probes) so the materialized rfb cohort stays narrow.
+-- Disclosure: a revealed repo shows all three, no_repo shows the title only,
+-- inaccessible_repo shows none. mr_iid_out is separate from run_fold's mr_iid,
+-- which feeds pr_agg and the merged witness and must stay plain runs.mr_iid (#4776).
 top_runs AS (
-    SELECT x.* FROM rfb x WHERE x.win = 'cur'
-    ORDER BY x.cost DESC, x.created_at DESC, x.run_id
-    LIMIT 10
+    SELECT t.*,
+           CASE WHEN t.repo_id_out IS NOT NULL THEN COALESCE(ri.issue_iid, ri.continued_issue_iid) END AS issue_iid_out,
+           CASE WHEN t.repo_key <> 'inaccessible_repo' THEN ri.issue_title END AS issue_title_out,
+           CASE WHEN t.repo_id_out IS NOT NULL THEN COALESCE(t.mr_iid, CASE WHEN t.kind = 'ci_fix' THEN ri.ci_fix_mr_iid END) END AS mr_iid_out
+    FROM (
+        SELECT x.* FROM rfb x WHERE x.win = 'cur'
+        ORDER BY x.cost DESC, x.created_at DESC, x.run_id
+        LIMIT 10
+    ) t
+    LEFT JOIN LATERAL (
+        SELECT r.issue_iid, r.continued_issue_iid, r.issue_title, r.ci_fix_mr_iid
+        FROM runs r WHERE r.id = t.run_id OFFSET 0
+    ) ri ON true
 ),
 pr_agg AS (
     SELECT rf.repo_id, rf.mr_iid, bool_or(rf.witnessed) AS wit,
@@ -1056,7 +1111,7 @@ SELECT jsonb_build_object(
             'cost', t.cost::numeric(24,6)::text,
             'input_tokens', t.input_tokens::bigint, 'cache_read_tokens', t.cache_read_tokens::bigint,
             'cache_creation_tokens', t.cache_creation_tokens::bigint, 'output_tokens', t.output_tokens::bigint,
-            'repo_key', t.repo_key, 'repo_id', t.repo_id_out, 'repo_path', t.repo_path_out,
+            'repo_key', t.repo_key, 'repo_id', t.repo_id_out, 'repo_path', t.repo_path_out, 'issue_iid', t.issue_iid_out, 'issue_title', t.issue_title_out, 'mr_iid', t.mr_iid_out,
             'user_id', t.user_id, 'user_email', t.email)
             ORDER BY t.cost DESC, t.created_at DESC, t.run_id)
         FROM top_runs t), '[]'::jsonb),

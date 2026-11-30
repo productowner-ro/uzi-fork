@@ -13,11 +13,11 @@ import type { GitCache, CodeSnapshotBootCandidate } from "./git.js";
 import type { Logger } from "./log.js";
 import type { ActiveRunRegistry } from "./active-run-registry.js";
 import type { Outbox } from "./outbox.js";
-import { CodexCrossCheck, CrossCheckMalformedError, validateCodeVerdict } from "./codex/cross-check.js";
+import { CODEX_USAGE_CHECKPOINT_EVENT, CodexCrossCheck, CrossCheckMalformedError, validateCodeVerdict } from "./codex/cross-check.js";
 import type { SdkQueryFn } from "./sdk-executor.js";
 import { ClaudeCrossCheck } from "./claude-cross-check.js";
 import { SECRET_PATH_PREFIXES } from "./guardrails.js";
-import { selectCodexBinding } from "./codex/select.js";
+import { selectCodexExecutionAuthority } from "./codex/select.js";
 import { CrossCheckCheckerUnavailableError } from "./codex/model-rejection.js";
 import { ChatSteering } from "./steering.js";
 import { makeTerminalOutboxDeps, postTerminalState, isStaleClaimRefusal } from "./terminal-resolve.js";
@@ -59,8 +59,14 @@ interface CrossCheckRunnerOptions {
   claudeQueryFn?: SdkQueryFn;
   /** Debounce window of the per-execute message batcher (config.messageBatchMs). Default 500. */
   batchMs?: number;
+  /** Test seam: the batcher's transient-failure trip window (default: the batcher's own). */
+  transientTripMs?: number;
+  /** Test seam: how often a pending (not yet eligible) usage checkpoint is retried. Default 300. */
+  checkpointRetryMs?: number;
   /** Registry of live runs' batcher rearm() hooks, shared with the other runners. */
   rearm?: Map<string, () => void>;
+  /** Validated private-CA bundle (config.codexExtraCa); reaches only a provider-bound Codex checker's launch. */
+  codexExtraCa?: import("./codex/extra-ca.js").ValidatedExtraCa;
 }
 
 /** Report-only plan checker. The child owns its checkout, usage and terminal journal. */
@@ -70,7 +76,7 @@ export class CrossCheckRunner {
   private readonly terminalDeps;
   constructor(private readonly client: WorkerClient, private readonly git: GitCache,
     private readonly log: Logger, private readonly opts: CrossCheckRunnerOptions = {}) {
-    this.model = opts.model ?? new CodexCrossCheck(client, log);
+    this.model = opts.model ?? new CodexCrossCheck(client, log, opts.codexExtraCa ? { codexExtraCa: opts.codexExtraCa } : {});
     this.claudeModel = opts.claudeModel ?? new ClaudeCrossCheck(log, {
       secretPaths: opts.secretPaths ?? SECRET_PATH_PREFIXES,
       ...(opts.claudeQueryFn ? { queryFn: opts.claudeQueryFn } : {}),
@@ -172,9 +178,19 @@ export class CrossCheckRunner {
     let familyName = "unknown";
     let stageName = "unknown";
     const usageSeqs: number[] = [];
+    const checkpointSeqs = new Set<number>();
+    // Latest checkpoint offer not yet emitted, and the unref'd timer that retries it.
+    let pendingCheckpoint: Record<string, unknown> | undefined;
+    let retryTimer: NodeJS.Timeout | undefined;
+    const clearPending = (): void => {
+      pendingCheckpoint = undefined;
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = undefined;
+    };
     // Summary first (idempotent), then the one close: the terminal fence is batcher.currentSeq().
     let sessionEnded = false;
     const finishTelemetry = async (): Promise<void> => {
+      clearPending();
       // Capture is whole only when the checker reported crossing into the model
       // (CheckActivityRecorder.modelStarted) and its session then ended: a check that failed
       // before the model started reports incomplete, never "0 reads, complete".
@@ -200,6 +216,8 @@ export class CrossCheckRunner {
     const runEnvClaim = runEnvClaimForms(claim.secrets.run_env, claim.secrets.run_env_redact);
     const runEnvForms = runEnvClaim.redaction;
     let runEnvRegistered = false;
+    const providerForms = claim.secrets.provider?.credential ? providerKeyForms(claim.secrets.provider.credential) : [];
+    let providerRegistered = false;
     // Identity until the secrets are known; every verdict body passes through it before it is reported.
     let redactVerdict: <T>(v: T) => T = (v) => v;
     let verdictDelivered = false;
@@ -225,24 +243,32 @@ export class CrossCheckRunner {
       }, ["checker"], this.log, codexOperationAuthorityIdentity(claim.secrets.codex.capability)) : undefined;
     operation?.own();
     try {
+      // Issue #4574 M2: the provider key forms are registered with the logger BEFORE the first awaited
+      // call, so a failure of the initial state report (or anything after it) can never log the key.
+      // Eviction is guarded by providerRegistered; SecretRegistry.remove is reference-counted because
+      // chat and judge register the same forms, so one holder's eviction never un-scrubs another's.
+      for (const s of providerForms) this.log.addSecret(s);
+      providerRegistered = true;
       const ack = await this.client.reportState(runId, { status: "running", claim_generation: claim.claim_generation });
       if (ack?.staleClaim) return;
       // PRD #4416 M2: the lead's secret run variables (run_env_redact, versions the checker may quote)
       // are registered with the logger and the redactors, and evicted in the finally below.
       for (const s of runEnvForms) this.log.addSecret(s);
       runEnvRegistered = true;
-      const secrets = [claim.secrets.forge_pat, claim.secrets.anthropic_oauth_token, ...(claim.secrets.provider?.credential ? providerKeyForms(claim.secrets.provider.credential) : []), claim.secrets.codex?.capability, ...runEnvForms];
+      const secrets = [claim.secrets.forge_pat, claim.secrets.anthropic_oauth_token, ...providerForms, claim.secrets.codex?.capability, ...runEnvForms];
       const scrubVerdictText = makeTextRedactor(secrets);
       redactVerdict = (v) => redactStrings(v, scrubVerdictText);
-      // PRD #4320: the cross-check lane cannot serve a provider until PRD #4322; the server refuses it
-      // first, this is the worker's second layer. Reported as an unavailable checker, never run.
-      if (claim.secrets.provider) throw new Error(PROVIDER_LANE_UNSUPPORTED);
+      // PRD #4320: a Claude-engine provider binding cannot serve the cross-check lane; the server refuses
+      // it first, this is the worker's second layer. Reported as an unavailable checker, never run. A
+      // Codex-engine binding (issue #4574 M2) is routed through selectCodexExecutionAuthority below.
+      if (claim.secrets.provider && claim.secrets.provider.engine !== "codex") throw new Error(PROVIDER_LANE_UNSUPPORTED);
       // An over-budget claim registered its raw values above and never runs: reported as an unavailable checker.
       if (runEnvClaim.overBudget) throw new Error(RUN_ENV_FORMS_OVER_BUDGET);
       const b = new MessageBatcher(this.client, runId, claim.last_seq ?? 0, this.opts.batchMs ?? 500, this.log,
         makeRedactor(secrets), makeTextRedactor(secrets), {
           ...(this.opts.outbox ? { outbox: this.opts.outbox } : {}),
           generation,
+          ...(this.opts.transientTripMs !== undefined ? { transientTripMs: this.opts.transientTripMs } : {}),
         });
       batcher = b;
       rearmFn = () => b.rearm();
@@ -254,7 +280,7 @@ export class CrossCheckRunner {
       const candidate = decodeCrossCheckClaim(claim.cross_check);
       // Single-family custody: a Codex checker holds only a Codex credential, a Claude checker only
       // the Anthropic token (PRD #2460); a claim carrying both, or neither, is invalid.
-      const family = selectCodexBinding(claim.secrets).kind;
+      const family = selectCodexExecutionAuthority(claim.secrets).kind;
       const hasAnthropic = Boolean(claim.secrets.anthropic_oauth_token);
       const checker = family === "codex" ? (hasAnthropic ? undefined : this.model)
         : hasAnthropic ? this.claudeModel : undefined;
@@ -323,10 +349,45 @@ export class CrossCheckRunner {
       if (!checkout) throw new Error("checker checkout unavailable");
       modelInvoked = true;
       rec.attach(checkout, home);
+      let initSeq: number | undefined;
+      const attemptPending = (): void => {
+        if (!pendingCheckpoint) return;
+        if (batcherClosed || b.isTripped() || b.hasEverSpilled()) { clearPending(); return; }
+        const delivered = b.deliveredThroughSeq();
+        if (initSeq !== undefined && (b.tombstonedSeqs().seqs.has(initSeq) || b.optionalTombstonedSeqs().seqs.has(initSeq)
+          || b.journalOnlySeqs().seqs.has(initSeq))) { clearPending(); return; }
+        const eligible = initSeq !== undefined && delivered >= initSeq && delivered === b.currentSeq()
+          && !b.isSpilled() && b.undeliveredFromSeq() === undefined;
+        if (!eligible) {
+          if (!retryTimer) {
+            retryTimer = setTimeout(() => { retryTimer = undefined; attemptPending(); }, this.opts.checkpointRetryMs ?? 300);
+            retryTimer.unref?.();
+          }
+          return;
+        }
+        const payload = pendingCheckpoint;
+        clearPending();
+        b.emit({ kind: "status", agent: "cross-checker", payload, optional: true });
+        // emit() drops an over-size or second-outstanding optional frame without assigning a seq.
+        if (b.currentSeq() > delivered) checkpointSeqs.add(b.currentSeq());
+      };
       const text = await checker!.run(claim, checkout, home, cancel.signal, async (payload) => {
+        if (payload.event === CODEX_USAGE_CHECKPOINT_EVENT) {
+          // Issue #4842: a checkpoint is best-effort and cumulative, so the latest offer wins. An
+          // offer that is not yet eligible (init still in flight, channel busy) is kept pending and
+          // retried until it is emitted, superseded, or dropped for good; it never joins usageSeqs,
+          // so its loss cannot fail the check.
+          pendingCheckpoint = payload;
+          attemptPending();
+          return;
+        }
+        // The final result carries the totals: a still-pending checkpoint is stale and must not
+        // follow it.
+        if (payload.event === "result") clearPending();
         b.emit({ kind: "status", agent: "cross-checker", payload });
         usageSeqs.push(b.currentSeq());
-      }, code ? () => { nativeCleanupConfirmed = true; } : undefined, rec).finally(() => { sessionEnded = true; });
+        if (payload.event === "init") initSeq = b.currentSeq();
+      }, code ?() => { nativeCleanupConfirmed = true; } : undefined, rec).finally(() => { sessionEnded = true; });
       cancel.signal.throwIfAborted();
       // Summary, then the one close: every row is delivered (or journaled) before the verdict and the
       // fence. The model timer is paused across the close so a slow post cannot turn a finished
@@ -347,9 +408,12 @@ export class CrossCheckRunner {
         const verdict = validateCodeVerdict(text);
         const findings = verdict.findings;
         const activity = rec.coverageEvidence();
-        const captureDelivered = !b.isTripped() && b.undeliveredFromSeq() === undefined
+        // Best-effort checkpoint seqs never count against capture; a journal-only checkpoint is ignored,
+        // and optional tombstones never appear in tombstonedSeqs().
+        const journaled = b.journalOnlySeqs();
+        const captureDelivered = !b.isTripped() && b.undeliveredRequiredFromSeq() === undefined
           && !b.tombstonedSeqs().overflow && b.tombstonedSeqs().seqs.size === 0
-          && !b.journalOnlySeqs().overflow && b.journalOnlySeqs().seqs.size === 0;
+          && !journaled.overflow && [...journaled.seqs].every((s) => checkpointSeqs.has(s));
         const coverage = normalizeCodeCoverage(inventory ?? { paths: [], inventory_incomplete: true, omitted_paths: 0,
           omitted_count_exact: false, reasons: ["inventory_failed"] }, verdict.coverage, captureDelivered ? activity.reads : new Set(), activity.complete && captureDelivered);
         const probe = await this.client.reportState(runId, { status: "running", claim_generation: claim.claim_generation }, cancel.signal);
@@ -445,6 +509,7 @@ export class CrossCheckRunner {
       }
     } finally {
       if (timer) clearTimeout(timer);
+      clearPending();
       // A stale-claim return reports no terminal state; its batcher is still closed exactly once.
       await finishTelemetry();
       if (rearmFn && this.opts.rearm?.get(runId) === rearmFn) this.opts.rearm.delete(runId);
@@ -488,6 +553,7 @@ export class CrossCheckRunner {
         }
       }
       if (runEnvRegistered) for (const s of runEnvForms) this.log.removeSecret(s);
+      if (providerRegistered) for (const s of providerForms) this.log.removeSecret(s);
       operation?.close();
       this.opts.activeRuns?.remove(runId);
     }
