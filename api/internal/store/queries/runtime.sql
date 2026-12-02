@@ -850,6 +850,103 @@ ORDER BY r.created_at DESC
 -- raise this without raising that and the badge counts start truncating silently.
 LIMIT 200;
 
+-- name: ListOpenDecisionRunIDsForUser :many
+-- The owner's runs that are waiting on a human decision (the plan gate or a question), oldest
+-- wait first, for the Slack App Home's decision list (PRD #4848). Ids only: the Home decorates
+-- them through ListRunsForUserByIDs. The kind filter is ListRunsForUser's, so a run the Runs page
+-- hides never reaches the Home. status_since is when the run entered its current status
+-- (migration 00163), so the order is the wait order; id breaks ties. LIMIT 50 bounds the
+-- by-ids read that follows; the caller shows fewer. No index was added for it.
+SELECT r.id
+FROM runs r
+WHERE r.user_id = @user_id
+  AND r.status IN ('awaiting_approval', 'awaiting_input')
+  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
+ORDER BY r.status_since, r.id
+LIMIT 50;
+
+-- name: ListRunsForUserByIDs :many
+-- ListRunsForUser's rows for a given set of the owner's run ids (the Slack App Home decorates the
+-- ids of ListOpenDecisionRunIDsForUser). The SELECT list, FROM and JOINs below are a VERBATIM
+-- copy of ListRunsForUser's, so the generated row has the identical field set and a caller
+-- converts it with store.ListRunsForUserRow(row); the two must stay identical (a no-DB test in
+-- the store package pins it, and a compile-time conversion there fails on a field drift). The WHERE
+-- keeps the owner scope and the kind filter, and replaces the repo / issue narrowings with the id
+-- set. Rows come newest first; a caller that needs the id list's order restores it itself.
+-- No LIMIT: callers pass at most 50 ids. @background_grace_cutoff is the same fail-open flag as
+-- in ListRunsForUser.
+SELECT sqlc.embed(r), rp.path_with_namespace AS repo_path, w.name AS worker_name,
+       c.forge_type,
+       i.web_url                 AS issue_web_url,   -- PRD #411: the forge issue's web URL for the run's clickable #<iid> link
+       -- PRD #4173 M6: the issue tracker project short name of a LINKED repo (empty for an unlinked or repo-less run),
+       -- so the handler derives the run's issue_key without a per-row repo read.
+       COALESCE(CASE WHEN rp.issue_tracker_connection_id IS NOT NULL AND rp.issue_tracker_project_short <> '' THEN rp.issue_tracker_project_short END, '')::text AS issue_tracker_project_short,
+       -- PRD #320 D8: the DISPLAY priority class from the ONE SQL function, so the
+       -- Runs-list pill and ClaimRun's ORDER BY are the same decision. @background_grace_cutoff
+       -- (now − RUN_BACKGROUND_GRACE) is the D4 fail-open flag: a demoted run created
+       -- before it reads as stale → class `restored` (past grace) rather than `background`.
+       fn_run_priority_class(r.kind, r.priority, r.created_at < @background_grace_cutoff) AS priority_class,
+       rv.verdict                AS judge_verdict,
+       -- issue #1418: does this run have an available recovery capture to export? The
+       -- capture half of the read-path landing_state derivation (workersvc.DeriveLandingState),
+       -- owner-scoped and riding idx_recovery_captures_run_owner (run_id, user_id). The
+       -- correlated EXISTS is cast to boolean so sqlc types it as a usable bool (an uncast
+       -- EXISTS types as interface{}); the inner alias c is the subquery's recovery_captures,
+       -- distinct from the outer forge_connections c.
+       (EXISTS (SELECT 1 FROM recovery_captures c WHERE c.run_id = r.id AND c.user_id = r.user_id AND c.state = 'available'))::boolean AS has_available_capture,
+       -- issue #4082: is a plan / code cross-check LIVE for this run? Presence only (no
+       -- findings, verdict, model or deadline). Both are scalar EXISTS in the select list, so
+       -- they cannot fan the list out or move the LIMIT. The planner may run one as a
+       -- per-row SubPlan or as a single hashed scan of the live checks (measured on #4082
+       -- with generic plans: low single-digit ms either way). The bodies are
+       -- copies of the health probes and must stay in step with them:
+       --   plan: HasLivePlanCrossCheck (plan_cross_check.sql), plus the kind guard below.
+       --   code: GetLiveCodeCrossCheckDeadline (code_cross_check.sql), with now() for @server_now.
+       (EXISTS (
+           SELECT 1 FROM cross_checks cc
+           JOIN runs lead ON lead.id = cc.lead_run_id
+           WHERE lead.id = r.id AND (lead.plan_cross_check_required OR lead.plan_cross_check_gated)
+             -- mirrors runkind.PlanCrossCheckable, which health.go applies in Go
+             AND lead.kind IN ('issue','prompt','self_improve','ci_fix','mr_rework')
+             AND cc.stage = 'plan' AND cc.round = (SELECT max(latest.round) FROM cross_checks latest WHERE latest.lead_run_id = cc.lead_run_id AND latest.stage = cc.stage) AND (cc.round = 1 OR (cc.automatic_rounds_enabled AND cc.round <= cc.automatic_revision_limit + 1)) AND cc.verdict = 'pending'
+             AND cc.lead_claim_generation = lead.claim_generation
+             AND lead.status IN ('claimed', 'running') AND lead.claim_released_at IS NULL
+             AND cc.deadline_at > now()
+       ))::boolean AS has_live_plan_cross_check,
+       (EXISTS (
+           SELECT 1
+           FROM runs lead
+           JOIN cross_checks cc ON cc.lead_run_id = lead.id
+           JOIN runs child ON child.id = cc.checker_run_id
+           WHERE lead.id = r.id AND lead.status = 'running'
+            AND lead.code_cross_check_required AND NOT lead.report_only
+            AND lead.fix_verdict IS DISTINCT FROM 'not_code'
+            AND lead.claim_released_at IS NULL AND cc.lead_claim_generation = lead.claim_generation
+            AND lead.kind IN ('issue','prompt','self_improve','ci_fix','mr_rework','task')
+            AND lead.harness IN ('claude','codex')
+            AND cc.stage = 'code' AND cc.outcome = 'pending' AND cc.interrupted_at IS NULL
+            AND cc.deadline_at > now()
+            AND child.target_run_id = lead.id AND child.kind = 'cross_check'
+            AND child.user_id = lead.user_id AND child.worker_id = lead.worker_id
+            AND child.harness IN ('claude','codex') AND child.harness <> lead.harness
+            AND child.harness = cc.checker_harness
+            AND child.status IN ('queued','claimed','running')
+       ))::boolean AS has_live_code_cross_check
+FROM runs r
+-- PRD #1908: LEFT JOINs so a repo-less JOB run (repo_id NULL) is listed with NULL repo_path and
+-- forge_type. Every other listed kind has a repo and a connection, so its row is unchanged.
+LEFT JOIN repos rp ON rp.id = r.repo_id
+LEFT JOIN forge_connections c ON c.id = rp.connection_id   -- forge_type for the per-run MR/PR noun (PRD #65 D2); every repo has a connection
+LEFT JOIN issues i ON i.repo_id = r.repo_id AND i.forge_issue_iid = r.issue_iid   -- PRD #411: 1:1 (issues UNIQUE (repo_id, forge_issue_iid)); yields the issue web URL for the run's #<iid> link
+LEFT JOIN workers w ON w.id = r.worker_id
+LEFT JOIN run_reviews rv
+       ON rv.target_run_id = r.id      -- UNIQUE target_run_id → at most one row (PRD #98 M4)
+      AND rv.user_id = r.user_id       -- self-standing owner scope; see the note above
+WHERE r.user_id = @user_id
+  AND r.id = ANY(@ids::uuid[])
+  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
+ORDER BY r.created_at DESC, r.id;
+
 -- name: ListPlanRevisionStateForRuns :many
 -- The plan-ish message rows ({plan, plan_revising}) for a page of runs, so the
 -- "latest by seq is plan_revising ⇒ revising" fold happens in Go (planRevisingSet),
@@ -1161,7 +1258,13 @@ SELECT sqlc.embed(runs),
               AND i.applied_at IS NULL AND i.disposition IS DISTINCT FROM 'superseded'
               AND NOT EXISTS (SELECT 1 FROM run_milestone_reconciliations a
                               WHERE a.run_id = i.run_id AND i.id <= a.stop_cutoff)
-        ))::boolean AS cancellation_requested
+        ))::boolean AS cancellation_requested,
+       -- Issue #4838: the active publication hold reason, read in the same statement so the
+       -- worker's ownership JSON is one consistent row. Empty when there is no active intent or
+       -- no hold, as the empty string (sqlc types a scalar subquery as a non-null string; the CHECK on
+       -- hold_reason never allows '').
+       COALESCE((SELECT p.hold_reason FROM run_publication_resume p
+                  WHERE p.run_id = runs.id AND p.state = 'active'), '')::text AS publication_hold_reason
 FROM runs
 WHERE runs.id = @id AND runs.worker_id = @worker_id
   AND (runs.kind <> 'cross_check' OR runs.claim_generation > 0);
@@ -3520,7 +3623,11 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   -- PRD #3252 m4: nor may a late report move a run held at phase_switch_unavailable to the gate. The hold
   -- keeps its claim and ResumePausedRun leaves it queued on the same worker and generation, which the
   -- paused-only exclusion above does not cover.
-  AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason = 'phase_switch_unavailable', FALSE));
+  AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason = 'phase_switch_unavailable', FALSE))
+  -- Issue #4838: a publication_forge_auth_rejected hold keeps its claim and generation through the
+  -- owner's Resume (queued, same worker); a late same-generation report must not move the queued row.
+  -- publication_auth_hold_generation = claim_generation is the fence; the next claim lifts it.
+  AND NOT (status = 'queued' AND publication_auth_hold_generation IS NOT NULL AND publication_auth_hold_generation = claim_generation);
 
 -- PRD #1795 M1: gate revision allocation. Every statement below runs inside SetState's
 -- awaiting_approval transaction, AFTER GetRunOwnedByWorkerForUpdate locked the run row and the
@@ -5643,6 +5750,15 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason IN ('provider_unavailable','codex_policy_hold'), FALSE))
   -- PRD #3252 m4: nor may one leave the phase-switch hold, which keeps this claim through ResumePausedRun's queued interval.
   AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason = 'phase_switch_unavailable', FALSE))
+  -- Issue #4838: a late report cannot move the active publication auth hold or its queued
+  -- Resume at the same generation. The next claim advances the generation.
+  AND NOT (publication_auth_hold_generation IS NOT NULL
+           AND publication_auth_hold_generation = claim_generation
+           AND (status = 'queued' OR
+                (status = 'recovery_wait'
+                 AND recovery_wait_cause IS NOT DISTINCT FROM 'forge_unreachable'
+                 AND recovery_wait_phase IS NOT DISTINCT FROM 'publication'
+                 AND recovery_retry_not_before IS NULL)))
   -- Issue #3181: a credential-switch hold (settling or unsettled) leaves paused only by the owner's
   -- resume/cancel, and a late park report must not rewrite its status_since (the incarnation fence).
   AND NOT (status = 'paused' AND COALESCE(hold_reason IN ('credential_switch_settling', 'credential_switch_unsettled'), FALSE))
@@ -5978,6 +6094,15 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason IN ('provider_unavailable','codex_policy_hold'), FALSE))
   -- PRD #3252 m4: nor may one leave the phase-switch hold, which keeps this claim through ResumePausedRun's queued interval.
   AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason = 'phase_switch_unavailable', FALSE))
+  -- Issue #4838: a late report cannot move the active publication auth hold or its queued
+  -- Resume at the same generation. The next claim advances the generation.
+  AND NOT (publication_auth_hold_generation IS NOT NULL
+           AND publication_auth_hold_generation = claim_generation
+           AND (status = 'queued' OR
+                (status = 'recovery_wait'
+                 AND recovery_wait_cause IS NOT DISTINCT FROM 'forge_unreachable'
+                 AND recovery_wait_phase IS NOT DISTINCT FROM 'publication'
+                 AND recovery_retry_not_before IS NULL)))
   -- Issue #3181: a credential-switch hold (settling or unsettled) leaves paused only by the owner's
   -- resume/cancel, and a late park report must not rewrite its status_since (the incarnation fence).
   AND NOT (status = 'paused' AND COALESCE(hold_reason IN ('credential_switch_settling', 'credential_switch_unsettled'), FALSE))
@@ -6111,6 +6236,15 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   -- claim (claim_released_at stays NULL) and ResumePausedRun leaves it queued with the same worker and
   -- generation, so only this predicate stops the old flight's report reviving it.
   AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason = 'phase_switch_unavailable', FALSE))
+  -- Issue #4838: reject a replay onto the active auth hold or its queued Resume at the same
+  -- generation. Recheck at the write in case the hold committed after the service read.
+  AND NOT (publication_auth_hold_generation IS NOT NULL
+           AND publication_auth_hold_generation = claim_generation
+           AND (status = 'queued' OR
+                (status = 'recovery_wait'
+                 AND recovery_wait_cause IS NOT DISTINCT FROM 'forge_unreachable'
+                 AND recovery_wait_phase IS NOT DISTINCT FROM 'publication'
+                 AND recovery_retry_not_before IS NULL)))
   -- PRD #1908: a job is completed only from a live (claimed or running) status. In particular the
   -- issue #329 supersede arm below must never flip a job the wall backstop failed with
   -- fail_origin 'run_timeout' to completed: the runner's result POST is refused as terminal, so
@@ -6204,6 +6338,14 @@ WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id
   AND NOT (runs.status IN ('paused', 'queued') AND COALESCE(runs.hold_reason IN ('provider_unavailable','codex_policy_hold'), FALSE))
   -- PRD #3252 m4: nor may one leave the phase-switch hold, which keeps this claim through ResumePausedRun's queued interval.
   AND NOT (runs.status IN ('paused', 'queued') AND COALESCE(runs.hold_reason = 'phase_switch_unavailable', FALSE))
+  -- Issue #4838: the worker-reported failed arm passes refuse_publication_auth_hold = true, so a
+  -- late same-generation failed report cannot end a publication_forge_auth_rejected hold (running
+  -- park row or the queued row after the owner's Resume). A stamped stop (cancel, plan_rejected)
+  -- still ends the run. Other callers pass NULL and are unchanged.
+  AND (sqlc.narg('refuse_publication_auth_hold')::boolean IS NOT TRUE
+       OR NOT (runs.publication_auth_hold_generation IS NOT NULL
+               AND runs.publication_auth_hold_generation = runs.claim_generation
+               AND COALESCE(runs.stop_kind, '') = ''))
   -- PRD #1247 M5a-1 rework (m6): the per-query generation fence, the SAME nil-guarded shape as
   -- UpdateRunLastSeq/InsertRunMessage. limit_wait (non-park + forge-park DEGRADED) callers skip
   -- the outer FOR UPDATE fence, so when a generation is supplied the fail applies ONLY to the
@@ -6640,6 +6782,13 @@ WITH candidates AS MATERIALIZED (
   -- service fence rejects reports carrying the old generation. Other holds stay paused-only.
   AND NOT (runs.status IN ('paused', 'queued') AND COALESCE(runs.hold_reason = 'provider_unavailable', FALSE))
   AND NOT (runs.status IN ('paused', 'queued') AND COALESCE(runs.hold_reason = 'phase_switch_unavailable', FALSE))
+  -- Issue #4838: the worker failed arm's branch_moved report passes refuse_publication_auth_hold = true,
+  -- so a late unstamped supersede cannot end a publication_forge_auth_rejected hold (same fence as
+  -- SetRunFailed). Other callers pass NULL and are unchanged.
+  AND (sqlc.narg('refuse_publication_auth_hold')::boolean IS NOT TRUE
+       OR NOT (runs.publication_auth_hold_generation IS NOT NULL
+               AND runs.publication_auth_hold_generation = runs.claim_generation
+               AND COALESCE(runs.stop_kind, '') = ''))
 ), parent_mapping AS MATERIALIZED (
     SELECT candidates.id AS run_id, parent.id AS parent_id
     FROM candidates
@@ -6691,6 +6840,13 @@ WHERE runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   -- service fence rejects reports carrying the old generation. Other holds stay paused-only.
   AND NOT (runs.status IN ('paused', 'queued') AND COALESCE(runs.hold_reason = 'provider_unavailable', FALSE))
   AND NOT (runs.status IN ('paused', 'queued') AND COALESCE(runs.hold_reason = 'phase_switch_unavailable', FALSE))
+  -- Issue #4838: the worker failed arm's branch_moved report passes refuse_publication_auth_hold = true,
+  -- so a late unstamped supersede cannot end a publication_forge_auth_rejected hold (same fence as
+  -- SetRunFailed). Other callers pass NULL and are unchanged.
+  AND (sqlc.narg('refuse_publication_auth_hold')::boolean IS NOT TRUE
+       OR NOT (runs.publication_auth_hold_generation IS NOT NULL
+               AND runs.publication_auth_hold_generation = runs.claim_generation
+               AND COALESCE(runs.stop_kind, '') = ''))
   AND runs.id IN (SELECT run_id FROM eligible_candidates);
 
 -- name: FailRunAutoStop :execrows
@@ -9156,6 +9312,9 @@ WITH candidates AS MATERIALIZED (
   -- PRD #3252 m4: the phase-switch hold keeps its claim through ResumePausedRun's queued interval; a heartbeat
   -- snapshot listing the run live at the held generation must not revive it to running.
   AND r.hold_reason IS DISTINCT FROM 'phase_switch_unavailable'
+  -- Issue #4838: nor may it revive a publication_forge_auth_rejected hold the owner Resumed (queued,
+  -- same worker and generation): the fence holds until the next claim moves claim_generation.
+  AND NOT (r.publication_auth_hold_generation IS NOT NULL AND r.publication_auth_hold_generation = r.claim_generation)
   AND (r.policy_outcome_id IS NULL OR r.policy_resolved_at IS NOT NULL)
   AND r.worker_id = @worker_id
   AND r.status = 'queued'
@@ -9232,6 +9391,9 @@ WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AN
   -- PRD #3252 m4: the phase-switch hold keeps its claim through ResumePausedRun's queued interval; a heartbeat
   -- snapshot listing the run live at the held generation must not revive it to running.
   AND r.hold_reason IS DISTINCT FROM 'phase_switch_unavailable'
+  -- Issue #4838: nor may it revive a publication_forge_auth_rejected hold the owner Resumed (queued,
+  -- same worker and generation): the fence holds until the next claim moves claim_generation.
+  AND NOT (r.publication_auth_hold_generation IS NOT NULL AND r.publication_auth_hold_generation = r.claim_generation)
   AND (r.policy_outcome_id IS NULL OR r.policy_resolved_at IS NOT NULL)
   AND r.worker_id = @worker_id
   AND r.status = 'queued'
