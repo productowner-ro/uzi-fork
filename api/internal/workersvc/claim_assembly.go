@@ -86,6 +86,9 @@ func (s *Service) openWithAutoRetry(ctx context.Context, run store.Run, choice s
 			return claimCred{}, secretChoice{}, err
 		}
 	}
+	if s.anthropicOpenedHook != nil {
+		s.anthropicOpenedHook(ctx, run.ID)
+	}
 	return cred, choice, nil
 }
 
@@ -195,7 +198,7 @@ var errForgeOriginClaimRefused = errors.New("forge origin snapshot is unknown or
 // CLAIMING worker, not just the run, because since PRD #104 M3 the credential a
 // run spends can depend on which worker picked it up.
 func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store.Run) (*ClaimPayload, error) {
-	if run.Kind == runkind.EvalGrade {
+	if run.Kind == runkind.EvalGrade || run.Kind == runkind.EvalHoldout {
 		return nil, ErrRunNotOwned
 	}
 	evalTrial := run.Kind == runkind.EvalTrial
@@ -259,10 +262,11 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	// Provider claims support ordinary engine-aware lanes only; refuse unsupported
 	// shapes before context or credential reads, without entering a vendor ladder. A Claude or
 	// Codex judge is supported (PRD #4322 M1a, #4574 M1); the worker capability check below gates it.
-	// A provider-bound Codex cross-check checker is supported (PRD #4574 M2); a Claude one stays refused.
+	// A provider-bound cross-check checker is supported for either engine (Codex PRD #4574 M2, Claude
+	// PRD #4322 M2); the worker capability check below gates each engine.
 	// A Claude job is supported (PRD #4322 M1b); a provider-bound Codex job (a data error) stays refused,
 	// and a profile-bound (isolated) provider job is refused by the isolated term.
-	if providerBoundRun(run) && ((run.Kind == runkind.Job && run.Harness != harnessClaude) || (run.Kind == runkind.CrossCheck && run.Harness != harnessCodex) ||
+	if providerBoundRun(run) && ((run.Kind == runkind.Job && run.Harness != harnessClaude) ||
 		isolated || (run.Harness != harnessClaude && run.Harness != harnessCodex) ||
 		(run.Harness == harnessCodex && run.Kind == runkind.Chat)) {
 		return nil, errProviderLaneClaimRefused
