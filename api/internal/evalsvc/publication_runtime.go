@@ -7,12 +7,10 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/vtmocanu/uzi/api/internal/evalartifact"
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -34,6 +32,14 @@ type publicationRuntime struct {
 	credential PublicationCredential
 	ciPaths    []string
 	ciClock    func() time.Time
+	refClock   func() time.Time
+}
+
+func (r publicationRuntime) refNow() time.Time {
+	if r.refClock != nil {
+		return r.refClock()
+	}
+	return time.Now()
 }
 
 // RunPublications runs separate due loops for publication effects and CI.
@@ -102,20 +108,9 @@ type verifiedPublicationArtifact struct {
 }
 
 func verifiedTrialArtifact(ctx context.Context, trial store.EvalTrial) (verifiedPublicationArtifact, error) {
-	identity := evalartifact.NeutralName + " <" + evalartifact.NeutralEmail + "> " + evalartifact.NeutralDate + "\n"
-	commit := "tree " + trial.TreeSha.String + "\nparent " + trial.BaseSha +
-		"\nauthor " + identity + "committer " + identity + "\n" + evalartifact.NeutralMessage
-	neutral := plumbing.ComputeHash(plumbing.CommitObject, []byte(commit)).String()
-	upload := ArtifactUpload{
-		BaseSHA: trial.BaseSha, HeadSHA: trial.HeadSha.String, TreeSHA: trial.TreeSha.String,
-		NeutralSHA: neutral, Patch: trial.Patch, Pack: trial.NeutralPack,
-	}
-	_, digest, err := upload.validate(ctx)
+	digest, neutral, err := verifyFrozenEvalArtifact(ctx, trial)
 	if err != nil {
 		return verifiedPublicationArtifact{}, err
-	}
-	if !trial.ArtifactDigest.Valid || digest != trial.ArtifactDigest.String {
-		return verifiedPublicationArtifact{}, ErrArtifactConflict
 	}
 	return verifiedPublicationArtifact{trial.ID, digest, neutral}, nil
 }

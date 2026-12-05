@@ -50,6 +50,8 @@ type stateRequestMinusGateRevision struct {
 	RevisionInputID             *int64                                 `json:"revision_input_id,omitempty"`
 	SupersededRevisionInputIDs  []int64                                `json:"superseded_revision_input_ids,omitempty"`
 	RequireRunning              bool                                   `json:"require_running,omitempty"`
+	RequireNoSwitchPending      bool                                   `json:"require_no_switch_pending,omitempty"`
+	RequireClaimedSource        bool                                   `json:"require_claimed_source,omitempty"`
 	CompletionFinalHead         *string                                `json:"completion_final_head,omitempty"`
 	State                       string                                 `json:"status"`
 	OpID                        *string                                `json:"op_id,omitempty"`
@@ -107,6 +109,8 @@ type stateRequestMinusGateRevision struct {
 	DiskParkPreventive          *bool                                  `json:"disk_park_preventive"`
 	RetainedCapacityOnly        *bool                                  `json:"retained_capacity_only,omitempty"`
 	RecoveryDetail              *string                                `json:"recovery_detail,omitempty"`
+	RecoveryDetailReason        json.RawMessage                        `json:"recovery_detail_reason,omitempty"`
+	RecoveryDetailFinding       json.RawMessage                        `json:"recovery_detail_finding,omitempty"`
 	ProductiveTurns             *int32                                 `json:"productive_turns"`
 	ProviderProgressTurns       *int32                                 `json:"provider_progress_turns"`
 	CheckpointContainsLatest    *bool                                  `json:"checkpoint_contains_latest"`

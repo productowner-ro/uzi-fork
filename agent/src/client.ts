@@ -17,7 +17,7 @@ import type { PublicationIntentRequest, PublicationIntentResult } from "./public
 import type { CodexCatalogDefaultBody, LeadConfigReportBody } from "./protocol.js";
 import { decodeCompletionPending, type CompletionPending } from "./completion-pending.js";
 import { CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY } from "./codex/codex-runtime-probe.js";
-import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY, decodeProviderBinding, ProviderBindingError, ProviderLaneUnsupportedError } from "./provider-binding.js";
+import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_ISOLATED_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY, decodeProviderBinding, ProviderBindingError, ProviderLaneUnsupportedError } from "./provider-binding.js";
 import { decodeRunEnvClaim, decodeRunEnvRedactResponse } from "./run-env-claim.js";
 import { SEMANTIC_GATE_ACK_MAX_BYTES, semanticGateAckSchema } from "./semantic-gate-wire.js";
 import { decodeInterruptedCalls, interruptedRegistration, type InterruptedRegistration, type InterruptedCalls } from "./interrupted-calls.js";
@@ -26,6 +26,7 @@ import { checkpointPublishDispatcher } from "./checkpoint-publish-transport.js";
 import type { ReadableStreamReadResult } from "node:stream/web";
 import { MaintenanceResources } from "./recovery-maintenance.js";
 import { MaintenanceBudget } from "./maintenance-budget.js";
+import type { CustodyAuthority, CustodyDescriptor } from "./custody-authority.js";
 import { readPlanCrossCheckReconciliation } from "./cross-check-reconciliation.js";
 import type { DindMeterSample } from "./dind-meter.js";
 import {
@@ -545,6 +546,24 @@ export class RequestError extends Error {
   }
 }
 
+/** Issue #4158: a retained same-gate handoff report that was refused (400, strict-decode refusal,
+ *  409 with its typed reason, or an unreadable ACK) or never sent (a frozen-allowlist violation).
+ *  The runner treats every one as a custody stop: no recovery, no provider entry. */
+export class RetainedHandoffSendError extends Error {
+  readonly status?: number;
+  /** The api's typed 409 reason (`switch_pending`, `retained_handoff_refused`) when it sent one. */
+  readonly reason?: string;
+  /** The parsed non-applied or unreadable ACK, when one was read. */
+  readonly ack?: StateAck;
+  constructor(message: string, detail: { status?: number; reason?: string; ack?: StateAck; cause?: unknown } = {}) {
+    super(message, detail.cause === undefined ? undefined : { cause: detail.cause });
+    this.name = "RetainedHandoffSendError";
+    this.status = detail.status;
+    this.reason = detail.reason;
+    this.ack = detail.ack;
+  }
+}
+
 /** All attempts of this state report received the complete pre-mutation decode refusal. */
 export class StateReportUnappliedError extends RequestError {
   constructor(readonly runId: string, refusal: RequestError) {
@@ -574,6 +593,16 @@ function withoutCheckpointPublication<T extends { checkpoint_publication?: unkno
   if (b.checkpoint_publication === undefined) return b;
   const copy = { ...b };
   delete copy.checkpoint_publication;
+  return copy;
+}
+
+/** Issue #4918: the same retained-park report without the two display-only evidence fields; every other field
+ *  (`recovery_detail`, `claim_generation`, `register_nonce`) is kept exactly as given. */
+function withoutRetainedEvidence<T extends { recovery_detail_reason?: unknown; recovery_detail_finding?: unknown }>(b: T): T {
+  if (b.recovery_detail_reason === undefined && b.recovery_detail_finding === undefined) return b;
+  const copy = { ...b };
+  delete copy.recovery_detail_reason;
+  delete copy.recovery_detail_finding;
   return copy;
 }
 interface StateAttemptEvidence {
@@ -1560,6 +1589,13 @@ const PUBLICATION_HOLD_REASONS: ReadonlySet<string> = new Set([
 /** Issue #4838: the api can park a run transactionally on a forge authentication rejection. */
 const PUBLICATION_HOLD_FORGE_AUTH_FEATURE = "publication_hold_forge_auth_v1";
 
+/** Issue #4158: ACKs whose 200 body carried an explicit `applied:false`; the retained handoff's
+ *  single send reads this as a refusal (the api's success ack omits the field). */
+const EXPLICIT_UNAPPLIED_ACKS = new WeakSet<StateAck>();
+/** Issue #4158: ACKs whose 200 body carried an `applied` field that is not a boolean; the retained handoff's strict send
+ *  reads this as an unreadable acknowledgement (other callers keep reading it as the field's omission). */
+const MALFORMED_APPLIED_ACKS = new WeakSet<StateAck>();
+
 /** Transport for the worker→API control plane (PRD §Worker protocol). */
 export class WorkerClient {
   private registeredWorkerId: string | undefined;
@@ -1575,6 +1611,9 @@ export class WorkerClient {
   private hasCodexProviderCheckerCapability = false;
   private hasClaudeProviderCheckerCapability = false;
   private hasClaudeProviderJobCapability = false;
+  /** Whether this registration advertised claude_provider_isolated_v1 (PRD #4322 M3); a Claude provider
+   *  job claim that is also profile-bound (`isolated_fetch`) is refused without it. */
+  private hasClaudeProviderIsolatedCapability = false;
   private hasCodexProviderCapability = false;
   private memoryAuthorityLostLogged = false;
   // Provenance survives uncertain registration; only a successful changed identity resets it.
@@ -1841,6 +1880,9 @@ export class WorkerClient {
   private readonly witnessedRunning = new Map<string, RunRegistrationEvidence>();
   /** Issue #4257: same shape for `checkpoint_publication`; sticky until the next register(). */
   private checkpointPublicationDropped = false;
+  /** Issue #4918: same shape for the retained-park evidence fields (`recovery_detail_reason`,
+   *  `recovery_detail_finding`); sticky until the next register(). */
+  private retainedEvidenceDropped = false;
 
   /**
    * The per-registration nonce the api minted on the last successful register (PRD #1390
@@ -2176,6 +2218,7 @@ export class WorkerClient {
     this.hasCodexProviderCheckerCapability = false;
     this.hasClaudeProviderCheckerCapability = false;
     this.hasClaudeProviderJobCapability = false;
+    this.hasClaudeProviderIsolatedCapability = false;
     this.hasCodexProviderCapability = false;
     this.hasBindinglessHoldCapability = false;
     this.latestDindMaintenanceValue = undefined;
@@ -2187,6 +2230,7 @@ export class WorkerClient {
     this.registrationEvidenceDropped = false;
     this.witnessedRunning.clear();
     this.checkpointPublicationDropped = false;
+    this.retainedEvidenceDropped = false;
     this.registrationReport = undefined;
     const originalCapabilities = Array.isArray(protocolCapabilities) ? [...protocolCapabilities] : undefined;
     const body: RegisterRequest = { name, version: this.version };
@@ -2267,6 +2311,7 @@ export class WorkerClient {
     this.hasCodexProviderCheckerCapability = originalCapabilities?.includes(CODEX_PROVIDER_CHECKER_CAPABILITY) ?? false;
     this.hasClaudeProviderCheckerCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_CHECKER_CAPABILITY) ?? false;
     this.hasClaudeProviderJobCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_JOB_CAPABILITY) ?? false;
+    this.hasClaudeProviderIsolatedCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_ISOLATED_CAPABILITY) ?? false;
     this.hasCodexProviderCapability = [CODEX_PROVIDER_CAPABILITY, CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY]
       .every(c => originalCapabilities?.includes(c) ?? false);
     // PRD #1390 M2a: capture the per-registration nonce the api minted, stamped onto every
@@ -2302,6 +2347,20 @@ export class WorkerClient {
   /** Whether the current API feature cache advertises `f`; gates optional wire extensions. */
   hasFeature(f: string): boolean {
     return this.serverFeatures.has(f);
+  }
+
+  private custodyAuthority: CustodyAuthority | undefined;
+
+  /** Issue #4158: share the runner's custody authority with this client's maintenance dispatch
+   *  (release/settle requests are checked against it before any I/O). Attach once per client;
+   *  with none attached, dispatch behaves exactly as before. */
+  attachCustodyAuthority(authority: CustodyAuthority | undefined): void {
+    this.custodyAuthority = authority;
+  }
+
+  /** The attached custody authority, for the runner, the recovery coordinator and the settler. */
+  custody(): CustodyAuthority | undefined {
+    return this.custodyAuthority;
   }
 
   /** Issue #4201: the nonce the most recent register response returned, for the apply route's fence. */
@@ -2796,7 +2855,7 @@ export class WorkerClient {
       if (isRecord(claim) && isRecord(claim.secrets)) {
         const provider = decodeProviderBinding(claim.secrets);
         if (provider) {
-          this.requireProviderCapability(provider.engine, claim.kind);
+          this.requireProviderCapability(provider.engine, claim.kind, claim.isolated_fetch != null);
           claim.secrets.provider = provider;
         }
         // PRD #4416 M2: run_env / run_env_redact are decoded fail-closed and bounded (a malformed list
@@ -2933,12 +2992,13 @@ export class WorkerClient {
    *  v2 (the api's claim SQL clause checks codex_provider_v1; its Go admission checks the trio of
  *  provider, harness and runtime v2), else the lane refuses. A Claude JUDGE claim (PRD #4322 M1a)
  *  additionally needs claude_provider_judge_v1, a Claude provider JOB claim (PRD #4322 M1b)
- *  claude_provider_job_v1, and a Claude provider CROSS-CHECK claim (PRD #4322 M2)
- *  claude_provider_checker_v1, on this registration; a Codex JUDGE claim (issue #4574)
+ *  claude_provider_job_v1 (and, when `isolated` is set because the claim is profile-bound, i.e. carries
+ *  `isolated_fetch`, also claude_provider_isolated_v1: PRD #4322 M3), and a Claude provider CROSS-CHECK
+ *  claim (PRD #4322 M2) claude_provider_checker_v1, on this registration; a Codex JUDGE claim (issue #4574)
  *  additionally needs codex_provider_judge_v1, and a Codex CROSS-CHECK claim (issue #4574 M2)
  *  codex_provider_checker_v1. A Claude EVAL GRADE claim is gated by claude_provider_judge_v1, not by
  *  the Claude checker capability, whereas a Codex eval grade claim needs the Codex checker one. */
-  private requireProviderCapability(engine: "claude" | "codex", kind?: string): void {
+  private requireProviderCapability(engine: "claude" | "codex", kind?: string, isolated = false): void {
     if (kind === "eval_grade" && !this.hasEvalGradeProviderCapability) {
       throw new ProviderBindingError("eval grade capability not advertised");
     }
@@ -2951,6 +3011,7 @@ export class WorkerClient {
     if (!this.hasClaudeProviderCapability) throw new ProviderBindingError("capability not advertised");
     if ((kind === "judge" || kind === "eval_grade") && !this.hasClaudeProviderJudgeCapability) throw new ProviderBindingError("judge capability not advertised");
     if (kind === "job" && !this.hasClaudeProviderJobCapability) throw new ProviderBindingError("job capability not advertised");
+    if (kind === "job" && isolated && !this.hasClaudeProviderIsolatedCapability) throw new ProviderBindingError("isolated job capability not advertised");
     if (kind === "cross_check" && !this.hasClaudeProviderCheckerCapability) throw new ProviderBindingError("checker capability not advertised");
   }
 
@@ -3290,7 +3351,7 @@ export class WorkerClient {
    * fail on real runs.
    */
   async reportState(runId: string, body: PlanCrossCheckStateRequest, signal?: AbortSignal,
-    options?: { iterationCancellation?: true; registrationEpoch?: number; checkpointPublication?: CheckpointPublicationInput }): Promise<StateAck> {
+    options?: { iterationCancellation?: true; registrationEpoch?: number; checkpointPublication?: CheckpointPublicationInput; retainedHandoffSessionId?: string }): Promise<StateAck> {
     const path = `${WORKER_API_PREFIX}/runs/${runId}/state`;
     if (options?.iterationCancellation) {
       // Snapshot before any asynchronous work; only the iteration sink cancellation
@@ -3337,6 +3398,8 @@ export class WorkerClient {
         }
       }
     }
+    if (body.require_no_switch_pending !== undefined || body.require_claimed_source !== undefined)
+      return this.reportRetainedHandoffOnce(runId, path, body, signal, options);
     if (body.source_publication !== undefined) {
       // Snapshot nested proof once, before either transport retries or caller mutation.
       const outbound: PlanCrossCheckStateRequest = Object.freeze(structuredClone(body));
@@ -3414,8 +3477,21 @@ export class WorkerClient {
           (body.register_nonce !== this.sourceEndDeclinedRegistration(runId, body.claim_generation!) ||
            !body.register_nonce)) throw new Error("source end hold requires current running witness");
       const evidence: StateAttemptEvidence = { ambiguous: false, refusals: 0 };
+      // Issue #4918: the display-only evidence fields are the newest members of this report. On the exact strict-decode
+      // refusal strip ONLY them, remember that for this registration and resend ONCE through the SAME evidence object, so
+      // an earlier ambiguous send still turns a later refusal into "outcome uncertain" below. A refusal of the resend
+      // propagates as it always did.
+      const first = this.retainedEvidenceDropped ? withoutRetainedEvidence(body) : body;
       try {
-        return await this.reportStateOnce(runId, path, Object.freeze({ ...body }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
+        try {
+          return await this.reportStateOnce(runId, path, Object.freeze({ ...first }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
+        } catch (error) {
+          if (!isStrictDecodeError(error) || !(error instanceof StateDecodeRefusalError) ||
+              (first.recovery_detail_reason === undefined && first.recovery_detail_finding === undefined)) throw error;
+          this.retainedEvidenceDropped = true;
+          this.log.warn("retained park evidence rejected by an api that cannot decode it; re-sent without it and stopped sending it for this registration", { run_id: runId });
+          return await this.reportStateOnce(runId, path, Object.freeze({ ...withoutRetainedEvidence(first) }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
+        }
       } catch (error) {
         // A later validation refusal says nothing about an earlier possibly applied send.
         if (evidence.refusedAfterAmbiguity) throw new Error("retained recovery park outcome uncertain", { cause: error });
@@ -3675,6 +3751,64 @@ export class WorkerClient {
     return ack;
   }
 
+  /** Issue #4158: the retained same-gate handoff's two flagged reports (S2 `running` with
+   *  require_no_switch_pending, S3 `awaiting_approval` with require_claimed_source). Each is sent
+   *  exactly as the frozen allowlist describes: no registration witness, checkpoint-publication
+   *  diagnostic, generation strip or any other fewer-fields resend (a flagged report's refusal is a
+   *  custody stop, never a degraded retry). One logical send: reportStateOnce is called with no
+   *  capability_inference_evidence, so it adds no compatibility variant, and reportStateVariant's
+   *  transient-failure loop (isTransient errors only, up to terminalRetrySchedule.length further
+   *  attempts) re-POSTs the identical frozen bytes; a non-transient error, a 400, a 409 or an
+   *  application-level refusal is never re-sent. The registration epoch the generic path would
+   *  consume belongs to the caller and is never read here: a caller that passes it is refused.
+   *  Any 400, strict-decode refusal, 409 or unreadable ACK throws RetainedHandoffSendError; only an
+   *  applied ACK is returned, for the runner to check against the gate it expects. */
+  private async reportRetainedHandoffOnce(runId: string, path: string, body: PlanCrossCheckStateRequest, signal: AbortSignal | undefined,
+    options: { registrationEpoch?: number; checkpointPublication?: CheckpointPublicationInput; retainedHandoffSessionId?: string } | undefined): Promise<StateAck> {
+    if (options?.registrationEpoch !== undefined || options?.checkpointPublication !== undefined)
+      throw new RetainedHandoffSendError("retained handoff report cannot carry a registration epoch or checkpoint publication");
+    const frozen = Object.freeze(structuredClone(body)) as PlanCrossCheckStateRequest;
+    const present = Object.keys(frozen).filter(key => (frozen as unknown as Record<string, unknown>)[key] !== undefined);
+    const positive = (v: unknown): boolean => Number.isSafeInteger(v) && (v as number) > 0;
+    const text = (v: unknown): boolean => typeof v === "string" && v.trim() !== "";
+    if (frozen.require_no_switch_pending === true && frozen.require_claimed_source === undefined) {
+      if (frozen.status !== "running" || !positive(frozen.claim_generation) ||
+          (frozen.session_id !== undefined && !text(frozen.session_id)) ||
+          present.some(key => !["status", "claim_generation", "require_no_switch_pending", "session_id"].includes(key)))
+        throw new RetainedHandoffSendError("retained handoff running report does not match its allowlist");
+    } else if (frozen.require_claimed_source === true && frozen.require_no_switch_pending === undefined) {
+      const required = ["status", "claim_generation", "session_id", "presentation_id", "plan_md",
+        "required_capabilities", "required_tools", "require_claimed_source"];
+      if (frozen.status !== "awaiting_approval" || !positive(frozen.claim_generation) ||
+          !text(frozen.session_id) || !text(frozen.presentation_id) || !text(frozen.plan_md) ||
+          !Array.isArray(frozen.required_capabilities) || !Array.isArray(frozen.required_tools) ||
+          (frozen.milestones !== undefined && !Array.isArray(frozen.milestones)) ||
+          (frozen.size_class !== undefined && typeof frozen.size_class !== "string") ||
+          required.some(key => !present.includes(key)) ||
+          present.some(key => !required.includes(key) && key !== "milestones" && key !== "size_class"))
+        throw new RetainedHandoffSendError("retained handoff presentation does not match its allowlist");
+      if (options?.retainedHandoffSessionId === undefined || frozen.session_id !== options.retainedHandoffSessionId)
+        throw new RetainedHandoffSendError("retained handoff presentation requires the claim's session id and it must match");
+    } else {
+      throw new RetainedHandoffSendError("retained handoff report carries both or an invalid flag");
+    }
+    let ack: StateAck;
+    try {
+      ack = await this.reportStateOnce(runId, path, frozen, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, { ambiguous: false, refusals: 0 });
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      throw new RetainedHandoffSendError(`retained handoff report failed: ${err instanceof Error ? err.message : String(err)}`,
+        { status: err instanceof RequestError ? err.status : undefined, cause: err });
+    }
+    if (!ack.applied || EXPLICIT_UNAPPLIED_ACKS.has(ack))
+      throw new RetainedHandoffSendError("retained handoff report refused", { status: 409, reason: ack.reason, ack });
+    // The api's success ack always names the run, so an absent or different id is unreadable; so is an `applied` field that
+    // is present but not a boolean (the api's success ack omits it).
+    if (ack.status === undefined || ack.runId !== runId || MALFORMED_APPLIED_ACKS.has(ack))
+      throw new RetainedHandoffSendError("retained handoff report answered with an unreadable acknowledgement", { ack });
+    return ack;
+  }
+
   /** Read-only capability: only an acknowledged running report of this exact registration and claim. */
   sourceEndDeclinedRegistration(runId: string, generation: number): string | undefined {
     const witness = this.witnessedRunning.get(runId);
@@ -3870,6 +4004,8 @@ export class WorkerClient {
               fields.memoryEpisode === memoryPark.binding.memory_episode) {
             Object.defineProperty(ack, "memoryParkAccepted", { value: memoryPark.binding, enumerable: true });
           }
+          if (res.status === 200 && fields.applied === false) EXPLICIT_UNAPPLIED_ACKS.add(ack);
+          if (res.status === 200 && fields.appliedMalformed === true) MALFORMED_APPLIED_ACKS.add(ack);
           if (typeof fields.runId === "string" && fields.runId.trim().length > 0)
             ack.runId = fields.runId;
           if (typeof fields.workerId === "string" && fields.workerId.trim().length > 0) {
@@ -4471,6 +4607,8 @@ export class WorkerClient {
       signal,
       RECOVERY_RELEASE_RESPONSE_MAX_BYTES,
       true,
+      undefined,
+      { runId, targetGeneration: generation },
     )) as RecoveryReleaseResponse;
   }
 
@@ -4866,6 +5004,10 @@ export class WorkerClient {
       body,
       undefined,
       signal,
+      undefined,
+      false,
+      undefined,
+      { runId, targetGeneration: body.predecessor_generation },
     )) as RecoverySettleResponse;
   }
 
@@ -4894,6 +5036,10 @@ export class WorkerClient {
       body,
       undefined,
       signal,
+      undefined,
+      false,
+      undefined,
+      { runId, targetGeneration: body.predecessor_generation },
     )) as RecoverySettleResponse;
   }
 
@@ -6196,8 +6342,9 @@ export class WorkerClient {
     maxResponseBytes?: number,
     fenceResponseAbort = false,
     semanticContext?: { generation: number; round: number },
+    custody?: CustodyDescriptor,
   ): Promise<unknown> {
-    const res = await this.fetchRaw("POST", path, body, timeoutMs, callerSignal);
+    const res = await this.fetchRaw("POST", path, body, timeoutMs, callerSignal, undefined, custody);
     if (res.status >= 400) throw await this.toError("POST", path, res);
     MaintenanceBudget.current()?.check();
     if (res.status === 204) {
@@ -6432,6 +6579,7 @@ export class WorkerClient {
     timeoutMs = this.httpTimeoutMs,
     callerSignal?: AbortSignal,
     requestHeaders?: Readonly<Record<string, string>>,
+    custody?: CustodyDescriptor,
   ): Promise<Response> {
     if (method === "POST") this.sealCodexAdmission(path, body);
     const headers: Record<string, string> = {
@@ -6454,7 +6602,8 @@ export class WorkerClient {
         : maintenanceSignal(timeoutMs),
     };
     if (body !== undefined) init.body = body instanceof RawJsonBody ? body.text : JSON.stringify(body);
-    return maintenanceFetch(this.transport ?? fetch, this.baseUrl + path, init);
+    return maintenanceFetch(this.transport ?? fetch, this.baseUrl + path, init,
+      this.custodyAuthority && custody ? { authority: this.custodyAuthority, desc: custody } : undefined);
   }
 
   private async toError(method: string, path: string, res: Response): Promise<RequestError> {
@@ -6549,7 +6698,13 @@ export function isFetchRejection(error: unknown): boolean {
   return (typeof error === "object" || typeof error === "function") && error !== null && fetchRejections.has(error);
 }
 
-async function maintenanceFetch(transport: typeof fetch, url: string, init: RequestInit): Promise<Response> {
+/** A request's custody check: the shared authority plus the run/generation the request acts on. */
+interface CustodyDispatch { authority: CustodyAuthority; desc: CustodyDescriptor }
+
+async function maintenanceFetch(transport: typeof fetch, url: string, init: RequestInit, custody?: CustodyDispatch): Promise<Response> {
+  // Issue #4158: a definite custody refusal is raised BEFORE the rpcAttempts charge and before any
+  // I/O (CustodyFenceRefusal = no POST); it is never a transport rejection.
+  custody?.authority.check(custody.desc);
   MaintenanceResources.consumeIfActive("rpcAttempts", 1);
   const resourceSignal = MaintenanceResources.signalIfActive();
   if (resourceSignal) init = { ...init, signal: AbortSignal.any([resourceSignal, ...(init.signal ? [init.signal] : [])]) };
@@ -6569,7 +6724,12 @@ async function maintenanceFetch(transport: typeof fetch, url: string, init: Requ
   }
   budget.check();
   const signal = AbortSignal.any([budget.signal, ...(init.signal ? [init.signal] : [])]);
-  const res = await budget.raceIO(() => markTransportRejection(transport(url, { ...init, signal }), signal), late => {
+  const res = await budget.raceIO(() => {
+    // Re-checked synchronously at the real dispatch (raceIO defers the action), outside
+    // markTransportRejection. A refusal here consumes the already-charged rpcAttempts unit only.
+    custody?.authority.check(custody.desc);
+    return markTransportRejection(transport(url, { ...init, signal }), signal);
+  }, late => {
     // One detached cancellation attempt; an uncooperative body cannot block the caller.
     void late.body?.cancel().catch(() => undefined);
   }, signal);
@@ -6847,6 +7007,7 @@ function parseOwnershipPublicationHold(raw: RunOwnershipResponse): RunOwnershipR
  */
 export async function readRunAck(res: Response, maxAckBytes?: number): Promise<{
   applied?: boolean;
+  appliedMalformed?: true;
   semanticGate?: StateAck["semanticGate"];
   semanticGateMalformed?: true;
   completionPending?: CompletionPending;
@@ -6953,6 +7114,7 @@ export async function readRunAck(res: Response, maxAckBytes?: number): Promise<{
     const run = parsed?.run;
     const out: {
       applied?: boolean;
+      appliedMalformed?: true;
       semanticGate?: StateAck["semanticGate"];
       semanticGateMalformed?: true;
       completionPending?: CompletionPending;
@@ -7017,6 +7179,8 @@ export async function readRunAck(res: Response, maxAckBytes?: number): Promise<{
     if (semanticMarker !== null && (semanticMarker !== "semantic_v1" || !out.semanticGate))
       out.semanticGateMalformed = true;
     if (typeof parsed?.applied === "boolean") out.applied = parsed.applied;
+    // Present but not a boolean (null, "false", 0): never read as the legacy omission.
+    else if (parsed !== null && typeof parsed === "object" && Object.hasOwn(parsed, "applied")) out.appliedMalformed = true;
     if (parsed?.completed_publication_receipt !== undefined && parsed.completed_publication_reason === undefined) out.completedPublicationCandidate = parsed.completed_publication_receipt;
     const completionReason = decodeCompletedPublicationReason(parsed?.completed_publication_reason);
     if (completionReason) out.completedPublicationReason = completionReason;
@@ -7390,7 +7554,7 @@ async function readTerminalRejectionBody(res: Response, signal: AbortSignal): Pr
 }
 
 /** Validate saved proof shape without admitting it to the state-report receipt registry. */
-function validExactClosedProof(value: Record<string, unknown>): boolean {
+export function validExactClosedProof(value: Record<string, unknown>): boolean {
   const f = value.final_receipt;
   if (value.state === "discarded") {
     // This typed policy outcome is issued only for an immutable server-side binding.

@@ -38,7 +38,12 @@ what differs.
 > the run stays queued with "no worker that supports model providers is online" until the worker
 > is updated. And uzi blocks any push to the forge, including checkpoints, whose commits contain
 > your provider key, so work that carries it stays on the worker and the run does not push it
-> (`push_secret_blocked` / `secret_remediation_pending`). Details:
+> (`push_secret_blocked` / `secret_remediation_pending`). A held checkpoint says so on the run's
+> activity feed, for example `checkpoint publish skipped: secret_remediation_pending
+> (finding_on_source: exact-value match of the provider key, commit 1a2b3c4d5e6f)`: the reason
+> class, that your key matched, and the commit (with a qualifier when it may not be the commit
+> that added the key), never the key or a path. A scan that could not finish reads
+> `(proof_unavailable)`; see [Publication withheld](./run-health.md#publication-withheld). Details:
 > [ADR-4320](../adr/4320-custom-model-providers.md#known-accepted-limit-the-cli-follows-redirects-activated-without-the-relay).
 
 ## Which URLs you can use
@@ -114,6 +119,19 @@ jobs and chat accept it; only cross-check refuses. If you use cross-check on a p
 a key without those characters and replace the old one. See
 [Cross-check on a Claude provider](#cross-check-on-a-claude-provider).
 
+**Settings and `uzi provider test` warn about that shape.** Saving a key (Settings) or testing it
+(Settings, `uzi provider test`) shows a warning with a fixed reason when up-to-date workers would
+refuse cross-check with it: the key holds one of those characters (`structural_character`) or is
+made only of number characters (`number_only`). The key is still saved and keeps working for runs,
+the judge, jobs and chat. Nothing is stored, so a later list or GET does not show the warning, and
+no part of the key is ever shown. The warning describes the rule up-to-date workers apply: Codex
+checker workers released before this rule do not enforce it until they are upgraded, and a
+provider-bound Claude checker already needs an upgraded worker (both under **Worker capability and
+rollout** in [Cross-check on a Claude provider](#cross-check-on-a-claude-provider)). No warning is
+not a promise that cross-check will accept the key: only these two shapes are advised, and the
+other refusals are in [Provider-bound checks and your
+key](./cross-check.md#provider-bound-checks-and-your-key).
+
 `uzi provider edit <name|id>` renames a provider and/or replaces its model map. Any `--model`
 replaces the whole map, so repeat every alias you want to keep.
 
@@ -130,7 +148,8 @@ and reports them as two separate lines:
 `inconclusive` means the gateway could not be judged (a network error, a timeout, a redirect or
 an unexpected reply), which is not a failure of the key. **Neither result certifies full
 compatibility with the engine.** A gateway can pass both and still differ on streaming, long
-contexts or other features.
+contexts or other features. The Test response, including through a CLI token, may also carry the
+fixed category of your own key's shape (`key_shape_warning`), never the key; see [The key](#the-key).
 
 The probe is dialed from the api directly, not from a worker, and it ignores proxy
 environment variables. It admits private gateway addresses (RFC 1918, carrier-grade NAT,
@@ -138,6 +157,13 @@ IPv6 unique-local) and refuses link-local (including cloud metadata), unspecifie
 and broadcast addresses. Loopback is refused unless the operator turned on the development
 flag. Limits: one test at a time per user, 30 per hour per user, and at most 4 tests running at once across the whole instance; the counts reset when the
 api restarts. Past any of these limits the request fails with the reason `provider_probe_rate_limited`.
+
+If a change to the provider or your key is still being saved when the Test stores its result, the
+Test waits for it. When the change finishes in time, the Test re-checks that the provider revision
+and your key are still the ones it tested; if they are not, it stores no result and answers 409
+(test again). Each lock the Test waits for while storing its result is bounded at 2 seconds,
+separately for each lock, so the total wait is not bounded. When one of those waits runs out, the
+Test stores no result, answers 409 (test again) and frees your Test slot.
 
 ## Use a provider as your Claude source
 
@@ -188,13 +214,14 @@ unless the provider is yours (or an [admin-shared definition](#admin-shared-prov
 - **Jobs run on your provider.** A [job](./jobs.md#jobs-on-a-model-provider) created through
   `/api/v1/jobs` for an owner whose Claude source is a provider runs on that provider, frozen when
   the job is created, with your provider key and no Anthropic token. A job that names a site list
-  (`egress_profile`) is still refused with `provider_lane_unsupported`, and site-list jobs on a
-  provider are not shipped yet. A job never parks: revocation (a removed allowlist entry or a replaced, disabled or deleted key) or a gateway rate limit fails it. The
+  (`egress_profile`) runs on the isolated research lane and is admitted only when your operator listed
+  the provider's host for that lane (see [Site-list jobs on a provider](./jobs.md#site-list-jobs-on-a-provider)). A job never parks: revocation (a removed allowlist entry or a replaced, disabled or deleted key) or a gateway rate limit fails it. The
   same redirect risk applies, and the job's agent can see your provider key in its environment. The
   worker scrubs the key from what the job publishes and withholds output files that carry it, but
   matching covers only the key's raw, JSON-escaped, `\/`, `\u`-escaped and percent-encoded forms (other
   encodings such as base64 are not detected), so this guards against accidental
-  publication only, not a malicious or prompt-injected job; see the linked section.
+  publication only, not a malicious or prompt-injected job; see [Jobs on a model
+  provider](./jobs.md#jobs-on-a-model-provider).
 - **Cross-check checkers run on your sources.** A plan or code check whose checker is Claude (the
   checker of a Codex lead) runs on your selected Claude source, and one whose checker is Codex on
   your selected Codex source, each frozen when the checker is created and never falling back to a
@@ -207,9 +234,22 @@ unless the provider is yours (or an [admin-shared definition](#admin-shared-prov
   [Cross-check on a Codex provider](#cross-check-on-a-codex-provider). Before PRD #4322 M2 a Claude
   checker was refused for such an owner, so older Codex-lead plans can show the human gate and older
   code checks the checker unavailable.
-- **Other lanes that cannot use a provider refuse.** The isolated research lane refuses provider
-  runs, and a site-list job is refused with `provider_lane_unsupported` while your Claude source is
-  a provider (see the job bullet above).
+- **Site-list jobs need a gateway host your operator listed.** The isolated research lane has no
+  internet: it reaches only its model host and the gateway hosts the operator listed
+  (`workers.isolatedLane.providerHosts`, empty by default). A site-list job under a provider source
+  is admitted only if the provider's base URL is `https` on port 443 and its host is on that list;
+  otherwise the create is refused with 409 `provider_host_not_admitted_isolated` and no job is created.
+  The host is checked again at every claim, so a host the operator removes while the job is queued
+  fails it terminally at its next claim. The job keeps the lane's tools: it reads the web only
+  through the fetch service, and only the model's traffic goes to your gateway. That traffic
+  includes the pages the fetch tool saved, so fetched pages reach your gateway, and through any
+  redirect it issues, as inputs do (the redirect warning above applies). A gateway that searches or
+  proxies the web itself can add content that is not on the site list, so the "official sources
+  only" property holds only for a gateway that does neither; your operator decides what to list. See
+  [Site-list jobs on a provider](./jobs.md#site-list-jobs-on-a-provider) and, for operators,
+  [Provider gateways on the lane](./isolated-research-lane.md#provider-gateways-on-the-lane).
+  Hosted acceptance (a real gateway, Antrea and OVN reach, a private CA, shared and
+  organization-funded keys, a mixed fleet) is pending in #4473 and is not verified here.
 - **Where judged traces go.** A provider judge sends the judged run's trace to your gateway, including
   the trace of a run that used an Anthropic token. A pinned vendor judge sends a provider run's trace to
   Anthropic. Because the Claude CLI follows gateway redirects (the warning above), judged trace bodies
@@ -328,8 +368,7 @@ refused a Claude checker for a provider-bound lead before PRD #4322 M2.
 - **Cost reads as unknown.** The checker's usage is tokens only, with no vendor pricing applied to
   a gateway model.
 
-Hosted acceptance with a real gateway is pending and not verified here (#4473). The isolated
-research lane and site-list jobs on a provider are not shipped.
+Hosted acceptance with a real gateway is pending and not verified here (#4473).
 
 ## Use a provider as your Codex source
 
@@ -604,11 +643,12 @@ definitions work. This is Claude only; a Codex definition is always per-user-key
 - **The key.** It is sealed with the instance key (`UZI_SECRET_KEY`) with the definition's id bound
   into the encryption, so a copied ciphertext does not open under another definition. There is no
   reveal route and no API or CLI returns the key; only its presence, enablement, set time and last
-  Test outcome are shown. Key controls, all cookie and CSRF admin writes:
+  Test outcome are shown, plus the fixed key-shape warning on the admin's own save or Test, which is
+  not stored. Key controls, all cookie and CSRF admin writes:
 
   | Control | Route | Effect |
   |---|---|---|
-  | Set or replace | `PUT /api/admin/providers/{id}/key` | Stores the key (16 to 4096 printable ASCII characters, excluding space: 0x21 to 0x7E; a provider-bound cross-check refuses some shapes, see [The key](#the-key)). A replace makes a new key version, keeps enabled or disabled as it was, and makes the previous Test result read as not tested. Allowed on a retired definition. Retirement alone keeps a run's frozen binding valid; a replace makes a new key version, so a run bound to the old key then refuses with `provider_binding_stale`. |
+  | Set or replace | `PUT /api/admin/providers/{id}/key` | Stores the key (16 to 4096 printable ASCII characters, excluding space: 0x21 to 0x7E; a provider-bound cross-check refuses some shapes, see [The key](#the-key)); the key is still saved, and the 200 response carries `key_shape_warning` (`structural_character` or `number_only`) when up-to-date workers would refuse cross-checks with it, which the page shows as a warning. A replace makes a new key version, keeps enabled or disabled as it was, and makes the previous Test result read as not tested. Allowed on a retired definition. Retirement alone keeps a run's frozen binding valid; a replace makes a new key version, so a run bound to the old key then refuses with `provider_binding_stale`. |
   | Enable or disable | `PATCH /api/admin/providers/{id}/key/enabled` | Sets `{"enabled": true\|false}`. Changing it makes a new key version, so the previous Test result is hidden. Test is refused while the key is disabled. |
   | Delete | `DELETE /api/admin/providers/{id}/key` | Removes the key and its Test result. |
 
@@ -792,8 +832,11 @@ The Test probe trusts the operator's `workers.extraCA` bundle (the chart also mo
 api pod). For a Claude provider under the chart's `workers.uidSplit`, the Claude CLI runs as a different uid that
 cannot read that bundle, so `workers.extraCA` reaches only the worker process there, not the CLI.
 A private-CA gateway can therefore pass **Test** and still fail from a run on a uid-split worker.
-Workers without `uidSplit` are covered. (The isolated research lane refuses provider runs, so it
-never reaches a gateway.) Ask your operator which applies.
+Workers without `uidSplit` are covered. A site-list job runs on an isolated-lane worker, which
+never takes the uid split, so `workers.extraCA` does reach its CLI even on a cluster that runs
+`workers.uidSplit` for other workers (and the gateway must also be listed for the lane, see
+[Provider gateways on the lane](./isolated-research-lane.md#listing-gateway-hosts); not yet
+verified on a live cluster). Ask your operator which applies.
 
 ## Retire or delete
 

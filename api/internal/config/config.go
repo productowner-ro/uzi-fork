@@ -59,6 +59,35 @@ func resolveDBMaxConns(raw, dsn string) (int32, string) {
 	return defaultDBMaxConns, "default"
 }
 
+// defaultDBMinIdleConns is the pgx pool idle floor when neither DB_MIN_IDLE_CONNS nor the
+// DATABASE_URL pool_min_idle_conns parameter sets one.
+const defaultDBMinIdleConns int32 = 2
+
+// resolveDBMinIdleConns picks the pool idle floor from raw (the DB_MIN_IDLE_CONNS value), then
+// the dsn's pool_min_idle_conns parameter, then defaultDBMinIdleConns, and reports which one won
+// ("env", "dsn", "default"). Zero is valid and disables the floor. An invalid raw value is warned
+// about once and skipped. A dsn pool_min_idle_conns that is present but not a non-negative int32
+// returns (-1, "dsn"): no override, so the store's own parse fails boot. A dsn pgconn cannot
+// parse is never logged (it holds credentials) and falls through to the default.
+func resolveDBMinIdleConns(raw, dsn string) (int32, string) {
+	raw = strings.TrimSpace(raw)
+	if raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 32); err == nil && v >= 0 {
+			return int32(v), "env"
+		}
+		slog.Warn("DB_MIN_IDLE_CONNS is not a non-negative 32-bit integer; ignoring it", "value", raw)
+	}
+	if pc, err := pgconn.ParseConfig(dsn); err == nil {
+		if p, ok := pc.RuntimeParams["pool_min_idle_conns"]; ok {
+			if v, perr := strconv.ParseInt(p, 10, 32); perr == nil && v >= 0 {
+				return int32(v), "dsn"
+			}
+			return -1, "dsn"
+		}
+	}
+	return defaultDBMinIdleConns, "default"
+}
+
 // Config holds all runtime settings derived from the environment.
 type Config struct {
 	// EvalGradingEnabled opens admission after every API and maintenance process is upgraded.
@@ -94,6 +123,13 @@ type Config struct {
 	DBMaxConns int32
 	// DBMaxConnsSource says where DBMaxConns came from: "env", "dsn" or "default".
 	DBMaxConnsSource string
+	// DBMinIdleConns is the resolved pgx pool idle floor: DB_MIN_IDLE_CONNS first, then the
+	// DATABASE_URL pool_min_idle_conns parameter, then defaultDBMinIdleConns. 0 disables the
+	// floor; -1 means "do not override" (the DSN carried an invalid pool_min_idle_conns, which
+	// the store rejects at boot).
+	DBMinIdleConns int32
+	// DBMinIdleConnsSource says where DBMinIdleConns came from: "env", "dsn" or "default".
+	DBMinIdleConnsSource string
 	// JWTSecret is the validated HS256 signing key.
 	JWTSecret []byte
 	// AuthTokenTTL is the session lifetime and cookie MaxAge.
@@ -205,6 +241,14 @@ type Config struct {
 	// providers.NormalizeBaseURL; a provider URL matches only an equal entry (no prefix or segment
 	// matching). Empty or unset means the feature is off: no provider can be created.
 	ProviderAllowedBaseURLs []string
+	// IsolatedProviderHosts (UZI_ISOLATED_PROVIDER_HOSTS, PRD #4322 M3 D41) is the operator-listed
+	// set of exact provider gateway host names an isolated-lane run may reach, the same list the
+	// chart renders into the lane's network policies (workers.isolatedLane.providerHosts). Entries
+	// are exact lowercase host names (checkIsolatedProviderHost), deduplicated in first-seen order;
+	// the list is parsed whether or not the lane is on. Empty or unset means no provider gateway
+	// is admitted on the lane. It is a host list only: a provider's base URL must still be an
+	// entry of ProviderAllowedBaseURLs.
+	IsolatedProviderHosts []string
 	// ProviderAllowLoopback (UZI_PROVIDER_ALLOW_LOOPBACK, default false) is the explicit dev flag
 	// that lets a loopback host, and http for it, appear in the allowlist and in a provider URL.
 	ProviderAllowLoopback bool
@@ -1050,6 +1094,7 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("%s is required", dbSource)
 	}
 	cfg.DBMaxConns, cfg.DBMaxConnsSource = resolveDBMaxConns(os.Getenv("DB_MAX_CONNS"), cfg.DatabaseURL)
+	cfg.DBMinIdleConns, cfg.DBMinIdleConnsSource = resolveDBMinIdleConns(os.Getenv("DB_MIN_IDLE_CONNS"), cfg.DatabaseURL)
 
 	jwtRaw, jwtSource, err := resolveSecret("JWT_SECRET")
 	if err != nil {
@@ -1120,6 +1165,11 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.ProviderAllowedBaseURLs, err = parseProviderAllowlist(getenv("UZI_PROVIDER_ALLOWED_BASE_URLS", ""), cfg.ProviderAllowLoopback)
+	if err != nil {
+		return Config{}, err
+	}
+	// PRD #4322 M3 D41: the isolated lane's provider gateway hosts, parsed even with the lane off.
+	cfg.IsolatedProviderHosts, err = parseIsolatedProviderHosts(getenv("UZI_ISOLATED_PROVIDER_HOSTS", ""))
 	if err != nil {
 		return Config{}, err
 	}
@@ -2444,6 +2494,87 @@ func parseProviderAllowlist(raw string, allowLoopback bool) ([]string, error) {
 		}
 		seen[norm] = struct{}{}
 		out = append(out, norm)
+	}
+	return out, nil
+}
+
+// isolatedProviderHostBadSuffixes are the special-use and in-cluster suffixes the isolated-lane
+// host list refuses (PRD #4322 M3 D41). The cluster's own DNS can be steered to answer them, so an
+// in-cluster or private gateway is unsupported; the lane's Drop rules keep those addresses
+// unreachable regardless. The chart helper uzi.isolatedProviderHostRefusal carries the same list.
+var isolatedProviderHostBadSuffixes = []string{".localhost", ".local", ".internal", ".arpa", ".svc", ".cluster.local"}
+
+// checkIsolatedProviderHost is the one host-name grammar of the isolated lane's provider host
+// list, shared with the chart (fixtures/isolated-provider-hosts/cases.json pins both readers).
+// A name is accepted only when it is: lowercase ASCII letters, digits, hyphens and dots; at most
+// 253 bytes; at least two labels of 1 to 63 bytes with no empty label and no leading or trailing
+// hyphen (xn-- punycode labels included); a LAST label that starts with a letter, which refuses
+// dotted-decimal IPs, numeric TLDs and numeric shorthand such as 0x7f.0x1; and not ending in a
+// special-use or in-cluster suffix. The returned reason is a fixed phrase and never carries the
+// input: the caller names the entry by position.
+func checkIsolatedProviderHost(h string) error {
+	if h == "" {
+		return errors.New("empty")
+	}
+	if len(h) > 253 {
+		return errors.New("longer than 253 bytes")
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '.' {
+			return errors.New("not an exact lowercase host name (ASCII letters, digits, hyphens and dots only: no uppercase, wildcard, scheme, port, path, IPv6 literal or non-ASCII)")
+		}
+	}
+	labels := strings.Split(h, ".")
+	if len(labels) < 2 {
+		return errors.New("needs at least two labels")
+	}
+	for _, l := range labels {
+		switch {
+		case l == "":
+			return errors.New("has an empty label (a leading, trailing or doubled dot)")
+		case len(l) > 63:
+			return errors.New("has a label longer than 63 bytes")
+		case l[0] == '-' || l[len(l)-1] == '-':
+			return errors.New("has a label that starts or ends with a hyphen")
+		}
+	}
+	if last := labels[len(labels)-1]; last[0] < 'a' || last[0] > 'z' {
+		return errors.New("its last label must start with a letter (an IP address or numeric name is not a host name)")
+	}
+	for _, suffix := range isolatedProviderHostBadSuffixes {
+		if strings.HasSuffix(h, suffix) {
+			return errors.New("ends in a special-use or in-cluster suffix (.localhost, .local, .internal, .arpa, .svc, .cluster.local): in-cluster and private gateways are unsupported")
+		}
+	}
+	return nil
+}
+
+// parseIsolatedProviderHosts parses UZI_ISOLATED_PROVIDER_HOSTS (PRD #4322 M3 D41): a comma list of
+// exact provider gateway host names the isolated lane may reach, the same list the chart renders
+// from workers.isolatedLane.providerHosts. Whitespace around an entry is trimmed and empty entries
+// are skipped; each remaining entry must satisfy checkIsolatedProviderHost, and duplicates are
+// dropped keeping the first-seen order. A bad entry is a hard boot error naming the variable and the
+// entry's 1-based position, never its text. An empty list returns nil: no provider gateway is
+// admitted on the lane.
+func parseIsolatedProviderHosts(raw string) ([]string, error) {
+	var out []string
+	seen := map[string]struct{}{}
+	pos := 0
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		pos++
+		if err := checkIsolatedProviderHost(part); err != nil {
+			return nil, fmt.Errorf("UZI_ISOLATED_PROVIDER_HOSTS entry %d: %w", pos, err)
+		}
+		if _, dup := seen[part]; dup {
+			continue
+		}
+		seen[part] = struct{}{}
+		out = append(out, part)
 	}
 	return out, nil
 }

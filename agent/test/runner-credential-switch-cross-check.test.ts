@@ -1654,7 +1654,7 @@ describe("issue #3953 m3: the invariant guards (hold bypassed, reservation insta
       });
       // Bypass the hold: the switch trips into the installed reservation.
       const hold = SteeringChannel.prototype.holdCredentialSwitch;
-      SteeringChannel.prototype.holdCredentialSwitch = () => ({ latched: () => false, close: () => {} });
+      SteeringChannel.prototype.holdCredentialSwitch = () => ({ latched: () => false, whenLatched: () => new Promise<void>(() => {}), close: () => {} });
       let captured: unknown;
       const runnerProto = RunRunner.prototype as unknown as { reportGenericFailure: (...args: unknown[]) => Promise<unknown> };
       const generic = runnerProto.reportGenericFailure;
@@ -1816,7 +1816,8 @@ describe("issue #3953 m3: semantic coverage forces a human gate after the checke
       if (body.status !== "awaiting_approval") return undefined;
       const ack = server.gateAck(body.claim_generation!, api.gateResumeFields(String(run.id)).resume_gate_revision!,
         body.semantic_park);
-      return { status: 200, body: { run, ...ack } };
+      // Issue #4939: the reconciliation group the real api returns on an applied gate, which the approved running must echo.
+      return { status: 200, body: { run, ...ack, ...api.reconciliationFor(String(run.id), body) } };
     };
     const switchSeen = watchSwitchDelivery();
     api.crossCheckHandler = async ({ runId, body }) => {

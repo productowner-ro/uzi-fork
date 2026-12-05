@@ -103,12 +103,17 @@ func TestNotifierAwaitingInputPostsQuestionInThread(t *testing.T) {
 // the user answered correctly, got a ✅, and the run discards it.
 func TestNotifierAwaitingInputRepostSameQuestionIsNoop(t *testing.T) {
 	rc, payload := parkedQuestionCtx(t, "q-1")
+	parsed, ok := runquestion.Parse(payload)
+	if !ok {
+		t.Fatal("fixture payload does not parse")
+	}
 	fs := &fakeNotifStore{
 		rc: rc, delivery: txt("U123"), question: payload,
 		msg: store.SlackRunMessage{
 			RunID: rc.ID, ChannelID: "D1", RootTs: "root1",
-			QuestionID: pgtype.Text{String: "q-1", Valid: true},
-			QuestionTs: pgtype.Text{String: "origcard", Valid: true},
+			QuestionID:     pgtype.Text{String: "q-1", Valid: true},
+			QuestionTs:     pgtype.Text{String: "origcard", Valid: true},
+			QuestionDigest: pgtype.Text{String: runquestion.Digest(parsed), Valid: true},
 		},
 	}
 	fp := &fakePoster{}
@@ -150,6 +155,13 @@ type tslessPoster struct{ fakePoster }
 
 func (p *tslessPoster) PostBlocks(ctx context.Context, ch, thread, fallback string, blks []slack.Block) (string, error) {
 	if _, err := p.fakePoster.PostBlocks(ctx, ch, thread, fallback, blks); err != nil {
+		return "", err
+	}
+	return "", nil
+}
+
+func (p *tslessPoster) PostThreadBroadcast(ctx context.Context, ch, thread, fallback string, blks []slack.Block) (string, error) {
+	if _, err := p.fakePoster.PostThreadBroadcast(ctx, ch, thread, fallback, blks); err != nil {
 		return "", err
 	}
 	return "", nil

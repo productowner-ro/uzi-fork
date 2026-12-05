@@ -550,6 +550,12 @@ func protocolFeatures(activeSnapshotEnabled, heldPublicationEnabled, publication
 		// worker ownership probe. Advertised UNCONDITIONALLY: a worker reports the new reason ONLY
 		// after seeing this token, because an older api answers an unknown hold reason 400.
 		{workersvc.PublicationHoldForgeAuthFeature},
+		// Issue #4918: this api accepts recovery_detail_reason and recovery_detail_finding on an
+		// adoption-refusal park report and stores them as diagnostics after the park committed. They
+		// never gate the park, its ACK, Resume or any SQL fence, and a malformed value is dropped
+		// with a fixed log code, never a refusal. Advertised UNCONDITIONALLY: a worker sends the two
+		// fields ONLY after seeing this token, because an older api answers the unknown fields 400.
+		{workersvc.RecoveryDetailEvidenceFeature},
 	}
 	if publicationResumeEnabled {
 		// Issue #1324: this api accepts NEW publication intents. Omitted when
@@ -1569,10 +1575,18 @@ func (h *Handler) WorkerRunState(w http.ResponseWriter, r *http.Request) {
 	}
 	var req workersvc.StateRequest
 	if err := decodeWorkerState(r, &req); err != nil {
+		if errors.Is(err, workersvc.ErrRetainedHandoffShape) {
+			httpx.ErrorReason(w, http.StatusBadRequest, "retained handoff report shape is invalid", "retained_handoff_shape")
+			return
+		}
 		httpx.Error(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	result, err := h.wsvc.SetStateReportWithReconciliation(r.Context(), wkr, runID, req)
+	// Issue #4918: the deferred flush dispatches the evidence job after the handler's response
+	// writes. The handler never waits for the evidence write, so it cannot delay or reshape the ACK.
+	ctx, flushAfterResponse := workersvc.WithAfterResponse(r.Context())
+	defer flushAfterResponse()
+	result, err := h.wsvc.SetStateReportWithReconciliation(ctx, wkr, runID, req)
 	run, applied, gateRevision := result.Run, result.Applied, result.GateRevision
 	if err != nil {
 		// PRD #1795 M1: a refused awaiting_approval report (historical presentation id, changed
@@ -1582,6 +1596,24 @@ func (h *Handler) WorkerRunState(w http.ResponseWriter, r *http.Request) {
 		// refusal cap was reached.
 		if errors.Is(err, workersvc.ErrStaleRevisionSource) {
 			httpx.JSON(w, http.StatusConflict, map[string]any{"run": h.workerRunDTO(r.Context(), run), "reason": "stale_revision_source"})
+			return
+		}
+		// Issue #4158: the retained-handoff fences. A malformed or un-negotiated flagged report is a
+		// typed 400; a pending-switch or retain-only refusal is a typed 409 {applied:false, run,
+		// reason} that wrote nothing.
+		if errors.Is(err, workersvc.ErrRetainedHandoffShape) {
+			httpx.ErrorReason(w, http.StatusBadRequest, "retained handoff report shape is invalid", "retained_handoff_shape")
+			return
+		}
+		if reason, ok := workersvc.RetainedHandoffRefusalReason(err); ok {
+			ack, ackErr := h.workerStateAck(w, r, run)
+			if ackErr != nil {
+				httpx.Error(w, http.StatusInternalServerError, "semantic completion authority unavailable")
+				return
+			}
+			ack["applied"] = false
+			ack["reason"] = reason
+			httpx.JSON(w, http.StatusConflict, ack)
 			return
 		}
 		if reason, ok := workersvc.GatePresentationRefusalReason(err); ok {

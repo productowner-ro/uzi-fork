@@ -436,8 +436,12 @@ type FakeClient struct {
 	// what SetMySlackPrefs updates; unset, a get answers 404 like a server that predates the route,
 	// and a set starts from the defaults. SlackPrefsErr fails both calls (it wins over the blanket
 	// Err). SlackPrefsGets and SlackPrefsSets count calls (zero proves a refusal before any request)
-	// and LastSlackPrefsUpdate is a copy of the last update sent.
+	// and LastSlackPrefsUpdate is a copy of the last update sent. SlackPrefsOmitDigest models a
+	// server that predates the daily digest: replies leave digest_at out (DigestReported false), an
+	// update carrying digest_at fails with the 400 "invalid request body" the strict decode gives,
+	// and one setting automation digest_only fails with "automation must be one of: ping, off".
 	SlackPrefs           *apitypes.SlackNotifyPrefsDTO
+	SlackPrefsOmitDigest bool
 	SlackPrefsErr        error
 	SlackPrefsGets       int
 	SlackPrefsSets       int
@@ -449,16 +453,18 @@ type FakeClient struct {
 	SharedProviderGets int
 
 	// Model providers (PRD #4320): ProviderList drives ListProviders; ProviderResult and
-	// ProviderProbe are the canned replies of the writes and the test; the Last* fields record
+	// ProviderProbe and ProviderKeyShapeWarning are the canned replies of the writes and the test
+	// (the warning is the server's raw key_shape_warning, any string); the Last* fields record
 	// what the command sent.
-	ProviderList        apitypes.ProviderListDTO
-	ProviderResult      apitypes.ProviderDTO
-	ProviderProbe       *apitypes.ProviderProbeDTO
-	LastProviderCreate  *apitypes.ProviderCreateRequest
-	LastProviderPatch   *apitypes.ProviderPatchRequest
-	LastProviderID      string
-	ProviderRetireCalls int
-	ProviderTestCalls   int
+	ProviderList            apitypes.ProviderListDTO
+	ProviderResult          apitypes.ProviderDTO
+	ProviderProbe           *apitypes.ProviderProbeDTO
+	ProviderKeyShapeWarning string
+	LastProviderCreate      *apitypes.ProviderCreateRequest
+	LastProviderPatch       *apitypes.ProviderPatchRequest
+	LastProviderID          string
+	ProviderRetireCalls     int
+	ProviderTestCalls       int
 	// ProviderSourceCalls counts provider source writes; LastProviderSource is the id it was last
 	// asked to select (nil = clear) and ProviderSourceSet says it was called at all.
 	LastProviderSourceEngine string

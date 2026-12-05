@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/issuetracker"
+	"github.com/vtmocanu/uzi/api/internal/issuetracker/asanatest"
 	"github.com/vtmocanu/uzi/api/internal/issuetracker/issuetrackertest"
 	"github.com/vtmocanu/uzi/api/internal/secretbox"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -32,6 +33,13 @@ type fakeQuerier struct {
 	repos map[uuid.UUID]*fakeRepo // link-side state; see link_fake_test.go
 	// deleteErr, when set, is what DeleteIssueTrackerConnectionForUser answers.
 	deleteErr error
+	// beforeShareLock, when set, runs just before LockIssueTrackerConnectionForShareForUser
+	// reads the row: where a test lands a reconnect between a link's check and its lock.
+	beforeShareLock func()
+	// afterRowRead, when set, runs after each GetIssueTrackerConnectionForUser read with the
+	// 1-based count of reads so far: where a test lands a reconnect between two reads.
+	afterRowRead func(n int)
+	rowReads     int
 }
 
 func (f *fakeQuerier) UpsertIssueTrackerConnection(_ context.Context, a store.UpsertIssueTrackerConnectionParams) (store.IssueTrackerConnection, error) {
@@ -68,13 +76,20 @@ func (f *fakeQuerier) ListIssueTrackerConnectionsByUser(_ context.Context, u uui
 
 func (f *fakeQuerier) GetIssueTrackerConnectionForUser(_ context.Context, a store.GetIssueTrackerConnectionForUserParams) (store.IssueTrackerConnection, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.rowReads++
+	n, hook := f.rowReads, f.afterRowRead
+	row, err := store.IssueTrackerConnection{}, pgx.ErrNoRows
 	for _, r := range f.rows {
 		if r.ID == a.ID && r.UserID == a.UserID {
-			return r, nil
+			row, err = r, nil
+			break
 		}
 	}
-	return store.IssueTrackerConnection{}, pgx.ErrNoRows
+	f.mu.Unlock()
+	if hook != nil {
+		hook(n)
+	}
+	return row, err
 }
 
 func (f *fakeQuerier) DeleteIssueTrackerConnectionForUser(_ context.Context, a store.DeleteIssueTrackerConnectionForUserParams) (int64, error) {
@@ -188,6 +203,70 @@ func TestConnectRefusesWhenAllowlistEmpty(t *testing.T) {
 	}
 	if len(h.q.rows) != 0 {
 		t.Fatal("a row was stored for a refused host")
+	}
+}
+
+func TestConnectionRefusesWrongTrackerOrigin(t *testing.T) {
+	srv := asanatest.NewOriginServer(t)
+	for _, tc := range []struct {
+		kind issuetracker.Kind
+		base string
+	}{
+		{issuetracker.KindAsana, testHost},
+		{issuetracker.KindYouTrack, srv.URL},
+	} {
+		for _, action := range []string{"connect", "reconnect", "open stored row"} {
+			t.Run(string(tc.kind)+"/"+action, func(t *testing.T) {
+				h := newHarness(t)
+				h.allow = map[string]bool{tc.base: true}
+				srv.ResetRequests()
+				builds := 0
+				h.svc.newDriver = func(kind issuetracker.Kind, opts issuetracker.Options) (issuetracker.Driver, error) {
+					builds++
+					return issuetracker.New(kind, opts)
+				}
+				user, conn := uuid.New(), uuid.New()
+				token := testToken("fixture")
+				if action != "connect" {
+					sealed, err := sealToken(h.box, user, tc.kind, tc.base, token)
+					if err != nil {
+						t.Fatal(err)
+					}
+					h.q.rows = []store.IssueTrackerConnection{{
+						UserID: user, ID: conn, Kind: string(tc.kind), BaseUrl: tc.base, TokenCiphertext: sealed,
+						AccountID: "11", AccountLogin: "bot", WorkspaceID: pgtype.Text{String: "12", Valid: tc.kind.UsesWorkspace()},
+					}}
+				}
+				var err error
+				if action == "open stored row" {
+					var d issuetracker.Driver
+					d, err = h.svc.DriverFor(t.Context(), user, conn, issuetracker.Binding{}, issuetracker.StateMapping{})
+					if d != nil {
+						t.Error("DriverFor returned a driver for the wrong host")
+						_, _ = d.VerifyToken(t.Context())
+					}
+				} else {
+					_, err = h.svc.Connect(t.Context(), user, string(tc.kind), tc.base, token)
+				}
+				if got := srv.Requests(); len(got) != 0 || builds != 0 {
+					t.Errorf("driver builds = %d, outbound requests = %v, want neither", builds, got)
+				}
+				if e := wantKind(t, err, KindBadRequest); e.Message != "base URL is not valid for this issue tracker kind" {
+					t.Errorf("unexpected refusal: %q", e.Message)
+				}
+			})
+		}
+	}
+}
+
+func TestAsanaConnectUsesNormalizedOrigin(t *testing.T) {
+	srv := asanatest.NewOriginServer(t)
+	h := newHarness(t)
+	h.allow = map[string]bool{srv.URL: true}
+	h.svc.newDriver = issuetracker.New
+	_, err := h.svc.Connect(t.Context(), uuid.New(), "asana", "https://APP.ASANA.COM/", srv.Token)
+	if err != nil || len(srv.Requests()) != 1 {
+		t.Fatalf("Connect: %v, requests = %v", err, srv.Requests())
 	}
 }
 

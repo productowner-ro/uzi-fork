@@ -684,6 +684,116 @@ export class FakeApi {
    *  on by default is left to the follow-up that retires the live-switch path (#4201). */
   modelCrossCheckRunningRule = false;
 
+  // --- retained same-gate handoff (issue #4158) -----------------------------------------------------
+  /** Opt in to the api's retained same-gate handoff: S2 (`running` with require_no_switch_pending) is refused 409
+   *  `switch_pending` while a credential switch is stamped; S3 (`awaiting_approval` with require_claimed_source) is refused
+   *  409 `retained_handoff_refused` unless the row is still `claimed` at the claim's generation (or it is the exact retry of
+   *  the presentation already applied); an applied S3 flips the ownership row to `awaiting_approval`; the ownership probe
+   *  carries claim_released / inventory_guarded / hold_reason / gate_revision; and the guarded-hold routes answer from
+   *  {@link setGuardedHold}. Meant to be combined with modelCrossCheckRunningRule (S2's approval rule) and gateRevisions. */
+  modelRetainedHandoff = false;
+
+  // --- issue #4939: the approved-running confirmation ------------------------------------------------
+  // The real api answers every APPLIED awaiting_approval and running report of a cross-checked run (gated and not auto, or
+  // required) that carries claim_generation with the atomic reconciliation snapshot (workersvc/service.go). The fake does the
+  // same from the claim the run executes under, and models the S2 `switch_pending` fence whether or not the whole handoff is
+  // modelled. Every hook below is per run and one-shot unless it says otherwise.
+  private readonly reconciliationOff = new Set<string>();
+  private readonly synthGates = new Map<string, { revision: number; id: string; digest: string }>();
+  private readonly runningAnswers = new Map<string, { times: number; answer: "destroy" | { status: number; body: unknown } }>();
+  private readonly runningProofOverrides = new Map<string, { times: number; fields: Record<string, unknown> }>();
+  private readonly runningStamps = new Map<string, { generation: number; opId: string }>();
+  /** Every flagged S2 (`running` with require_no_switch_pending) that reached the api, whether or not the handoff is modelled. */
+  readonly s2Arrivals: { runId: string; body: StateRequest }[] = [];
+  /** Stop answering this run's applied acks with the reconciliation snapshot (an api that does not send it). */
+  suppressReconciliation(runId: string, off = true): void {
+    if (off) this.reconciliationOff.add(runId); else this.reconciliationOff.delete(runId);
+  }
+  /** Answer the next `times` S2 of the run with `answer` instead of processing it: a raw status and body (a string body is sent
+   *  verbatim), or "destroy" to drop the connection. Nothing is recorded as applied. */
+  forceNextRunningAnswer(runId: string, answer: "destroy" | { status: number; body: unknown }, times = 1): void {
+    this.runningAnswers.set(runId, { times, answer });
+  }
+  /** Overwrite fields of the reconciliation on the next `times` APPLIED flagged-running (S2) acks (an undefined value removes the field). */
+  overrideRunningReconciliation(runId: string, fields: Record<string, unknown>, times = 1): void {
+    this.runningProofOverrides.set(runId, { times, fields });
+  }
+  /** Stamp a credential switch (carried on the ACK, as the api's workerStateAck does) right after the next applied S2. */
+  stampAfterRunning(runId: string, generation: number, opId: string): void {
+    this.runningStamps.set(runId, { generation, opId });
+  }
+
+  /** The reconciliation fields of an applied awaiting_approval/running ack of a cross-checked run, or undefined. Public so a test
+   *  that scripts the ACK itself (stateAckWire) can carry the group the real api returns. */
+  reconciliationFor(runId: string, body: StateRequest): Record<string, unknown> | undefined {
+    const claim = this.claimByRun.get(runId);
+    if (!claim || this.reconciliationOff.has(runId) || body.claim_generation === undefined) return undefined;
+    if (body.status !== "awaiting_approval" && body.status !== "running") return undefined;
+    // The api's service.go sends the reconciliation for any run that is PlanCrossCheckRequired or PlanCrossCheckGated.
+    if (claim.plan_cross_check_gated !== true && claim.plan_cross_check_required !== true) return undefined;
+    const real = this.gateByRun.get(runId);
+    let gate: { revision: number; id?: string; digest?: string };
+    if (real !== undefined && real.revision > 0) {
+      gate = { revision: real.revision, ...(real.currentId !== null ? { id: real.currentId } : {}),
+        digest: createHash("sha256").update(JSON.stringify(real.snapshot)).digest("hex") };
+    } else {
+      // No modelled gate (gateRevisions off): a presentation still gets a revision, id and digest, as the api's always do.
+      let synth = this.synthGates.get(runId);
+      if (body.status === "awaiting_approval") {
+        synth = { revision: (synth?.revision ?? 0) + 1, id: body.presentation_id ?? randomUUID(),
+          digest: createHash("sha256").update(body.plan_md ?? "").digest("hex") };
+        this.synthGates.set(runId, synth);
+      }
+      gate = synth ?? { revision: 0 };
+    }
+    return {
+      claim_generation: body.claim_generation, plan_cross_check_settled: true,
+      lead_last_seq: Math.max(0, ...this.messages(runId).map((m) => m.seq)),
+      current_plan_sha256: createHash("sha256").update(this.storedPlanByRun.get(runId) ?? "").digest("hex"),
+      gate_revision: gate.revision,
+      ...(gate.revision > 0 ? { gate_presentation_id: gate.id, gate_payload_digest: gate.digest } : {}),
+    };
+  }
+
+  private readonly retainableGateRuns = new Set<string>();
+  /** S1: mark the run's gate retainable, so {@link gateResumeFields} carries `resume_gate_retainable: true` (the server's
+   *  proof). Only a worker advertising retained_gate_handoff_v1 receives it, which every test worker does. */
+  markGateRetainable(runId: string, retainable = true): void {
+    if (retainable) this.retainableGateRuns.add(runId);
+    else this.retainableGateRuns.delete(runId);
+  }
+  /** Every S2/S3 request this fake answered, in order. */
+  readonly handoffRequests: { runId: string; flag: "S2" | "S3"; body: StateRequest; outcome: "applied" | "refused"; reason?: string }[] = [];
+  private readonly handoffRefusals = new Map<string, { flag: "S2" | "S3"; reason?: string; times: number; echo?: string }>();
+  /** Refuse the next `times` S2/S3 request of the run with a 409 carrying `reason` (omitted = an UNTYPED generic refusal,
+   *  like the api's owner-hold or stale-claim answers). */
+  refuseHandoffNext(runId: string, flag: "S2" | "S3", reason?: string, times = 1, echo?: string): void {
+    // `echo` makes the unapplied answer carry that run status (the ACK of a refused running that still reads running).
+    this.handoffRefusals.set(runId, { flag, ...(reason === undefined ? {} : { reason }), times, ...(echo === undefined ? {} : { echo }) });
+  }
+  private readonly handoffOwnership = new Map<string, Record<string, unknown>>();
+  /** Override fields of the ownership probe the modelled api adds (claim_released, inventory_guarded, hold_reason, gate_revision). */
+  setHandoffOwnership(runId: string, fields: Record<string, unknown> | undefined): void {
+    if (fields === undefined) this.handoffOwnership.delete(runId);
+    else this.handoffOwnership.set(runId, fields);
+  }
+  /** The guarded hold the claim inserted at its generation, as the hold inventory and the exact read answer it. */
+  private readonly guardedHolds = new Map<string, {
+    holdId: string; repoId: string; generation: number;
+    exact: Record<string, unknown>; listing?: Record<string, unknown>[]; failList?: number; failExact?: number; undefinedExact?: boolean;
+  }>();
+  /** Install the run's guarded hold. `exact` overrides fields of the exact read; `listing` replaces the inventory entirely. */
+  setGuardedHold(runId: string, hold: { holdId: string; repoId: string; generation: number; exact?: Record<string, unknown>;
+    listing?: Record<string, unknown>[]; failList?: number; failExact?: number; undefinedExact?: boolean }): void {
+    this.guardedHolds.set(runId, { ...hold, exact: hold.exact ?? {} });
+  }
+  /** Every custody write (release, settle, settle-live) that reached the modelled api (opt-in with modelRetainedHandoff). */
+  readonly custodyRequests: { runId: string; kind: "release" | "settle" | "settle-live"; body: Record<string, unknown> }[] = [];
+  /** A modelled release commits server-side as an uncharged reset: the run's row becomes `queued`. */
+  releaseCommitsReset = false;
+  /** GET /recovery-holds requests (the inventory and the exact reads) the modelled hold routes answered. */
+  readonly holdReads: { runId: string; generation?: number }[] = [];
+
   /** Issue #4158: with modelCrossCheckRunningRule on, also hold ORDINARY (non-cross-check) runs to the api's running rule too
    *  (their awaiting_approval arm needs any applied, non-superseded approve_plan). Off by default, so
    *  every other test keeps the fake's accept-everything behaviour for ordinary runs. */
@@ -1196,6 +1306,7 @@ export class FakeApi {
     if (!g || g.revision <= 0) return {};
     return {
       resume_gate_revision: g.revision,
+      ...(this.retainableGateRuns.has(runId) ? { resume_gate_retainable: true } : {}),
       ...(g.currentId !== null ? { resume_gate_presentation_id: g.currentId } : {}),
       resume_gate_presented: {
         required_capabilities: g.snapshot.required_capabilities,
@@ -1949,6 +2060,40 @@ export class FakeApi {
     // routed here. No override ⇒ 200 {status:"running"} (still ours, keep going).
     // PRD 4416 M2: the run-env redact maintenance read; a run holding no secret variables answers protected:false.
     if (req.method === "GET" && /^\/api\/worker\/runs\/[^/]+\/run-env-redact$/.test(p)) return send(res, 200, { protected: false });
+    // Issue #4158 (opt-in, modelRetainedHandoff): the maintenance writes a custody fence must keep off the wire. Each is
+    // recorded; a release answers an exact-generation release, and `releaseCommitsReset` models a release that committed
+    // server-side by resetting the run's row to `queued` (the uncharged reset an already-sent lower-generation leg causes).
+    const custodyWrite = /^\/api\/worker\/runs\/([^/]+)\/(archives\/release|recovery-holds\/([^/]+)\/(settle|settle-live))$/.exec(p);
+    if (req.method === "POST" && custodyWrite && this.modelRetainedHandoff) {
+      const runId = custodyWrite[1]!;
+      const kind = custodyWrite[2] === "archives/release" ? "release" : custodyWrite[4] === "settle" ? "settle" : "settle-live";
+      this.custodyRequests.push({ runId, kind, body: structuredClone(json) });
+      if (kind === "release") {
+        if (this.releaseCommitsReset) this.setOwnershipStatus(runId, "queued", this.ownershipByRun.get(runId)?.generation);
+        return send(res, 200, { run_id: runId, released: true, holds_released: 1, retained: false, generation: json.generation });
+      }
+      return send(res, 200, { run_id: runId, hold_id: custodyWrite[3], outcome: "retained", reason: "not_eligible" });
+    }
+    const holdsMatch = /^\/api\/worker\/runs\/([^/]+)\/recovery-holds$/.exec(p);
+    if (req.method === "GET" && holdsMatch && this.guardedHolds.has(holdsMatch[1] as string)) {
+      const runId = holdsMatch[1] as string;
+      const hold = this.guardedHolds.get(runId)!;
+      const wanted = new URL(req.url ?? "", "http://fake.invalid").searchParams.get("generation");
+      this.holdReads.push({ runId, ...(wanted === null ? {} : { generation: Number(wanted) }) });
+      const status = this.ownershipByRun.get(runId)?.status ?? this.rowStatusByRun.get(runId) ?? "claimed";
+      if (wanted === null) {
+        if (hold.failList !== undefined && hold.failList > 0) { hold.failList--; return send(res, 500, { error: "injected hold inventory failure" }); }
+        return send(res, 200, { run_id: runId, holds: hold.listing ?? [{
+          hold_id: hold.holdId, generation: hold.generation, inventory_guarded: true, has_available_capture: false }] });
+      }
+      if (hold.failExact !== undefined && hold.failExact > 0) { hold.failExact--; return send(res, 500, { error: "injected exact hold failure" }); }
+      if (hold.undefinedExact === true) return send(res, 200, { run_id: runId });
+      return send(res, 200, { run_id: runId, exact_hold: {
+        run_id: runId, hold_id: hold.holdId, generation: hold.generation, repo_id: hold.repoId,
+        original_worker_id: this.registeredWorkerId, original_worker_identity: "fake-worker-identity",
+        live_worker_id: this.registeredWorkerId, live_run_id: runId, inventory_guarded: true, state: "open",
+        run_status: status, current_claim_generation: hold.generation, claim_released: false, ...hold.exact } });
+    }
     const ownMatch = /^\/api\/worker\/runs\/([^/]+)\/ownership$/.exec(p);
     if (req.method === "GET" && ownMatch) {
       const runId = ownMatch[1] as string;
@@ -1981,6 +2126,15 @@ export class FakeApi {
       if (o.generation !== undefined) body.claim_generation = o.generation;
       if (o.inventoryGuarded !== undefined) body.inventory_guarded = o.inventoryGuarded;
       if (o.holdReason !== undefined) body.hold_reason = o.holdReason;
+      if (this.modelRetainedHandoff) {
+        // The modelled api always sends these on the probe (handler/worker_protocol.go).
+        const gate = this.gateByRun.get(runId);
+        Object.assign(body, {
+          claim_released: false, inventory_guarded: o.inventoryGuarded ?? true, hold_reason: o.holdReason ?? null,
+          gate_revision: gate !== undefined && gate.revision > 0 ? gate.revision : this.presentedSeedByRun.get(runId)?.revision ?? 0,
+          ...this.handoffOwnership.get(runId),
+        });
+      }
       Object.assign(body, cr);
       return send(res, 200, body);
     }
@@ -2442,6 +2596,42 @@ export class FakeApi {
     ) {
       return send(res, 409, { error: "run is not running", run: { id: runId, status: lastStatus } });
     }
+    // Issue #4939: the flagged S2 on its own (no handoff modelled): a scripted answer, then the api's switch fence.
+    const s2 = body.require_no_switch_pending === true && body.require_claimed_source === undefined;
+    if (s2) {
+      this.s2Arrivals.push({ runId, body: structuredClone(body) });
+      const forced = this.runningAnswers.get(runId);
+      if (forced !== undefined && forced.times > 0) {
+        forced.times--;
+        if (forced.answer === "destroy") { res.destroy(); return; }
+        const raw = forced.answer.body;
+        res.writeHead(forced.answer.status, { "Content-Type": "application/json" });
+        res.end(typeof raw === "string" ? raw : JSON.stringify(raw));
+        return;
+      }
+      if (!this.modelRetainedHandoff && this.switchPendingRuns.has(runId))
+        return send(res, 409, { run: { id: runId, status: this.rowStatusByRun.get(runId) ?? "claimed", hold_reason: null }, reason: "switch_pending" });
+    }
+    // Issue #4158 (opt-in, modelRetainedHandoff): the two flagged handoff reports.
+    const handoffFlag = !this.modelRetainedHandoff ? undefined
+      : body.require_no_switch_pending === true ? "S2" as const : body.require_claimed_source === true ? "S3" as const : undefined;
+    if (handoffFlag !== undefined) {
+      const rowStatus = this.rowStatusByRun.get(runId) ?? "claimed";
+      const refuse = (reason?: string, echo?: string) => {
+        this.handoffRequests.push({ runId, flag: handoffFlag, body: structuredClone(body), outcome: "refused", ...(reason === undefined ? {} : { reason }) });
+        return send(res, 409, { ...(echo === undefined ? {} : { applied: false }), run: { id: runId, status: echo ?? rowStatus, hold_reason: null }, ...(reason === undefined ? {} : { reason }) });
+      };
+      const forced = this.handoffRefusals.get(runId);
+      if (forced !== undefined && forced.flag === handoffFlag && forced.times > 0) { forced.times--; return refuse(forced.reason, forced.echo); }
+      if (handoffFlag === "S2" && this.switchPendingRuns.has(runId)) return refuse("switch_pending");
+      if (handoffFlag === "S3") {
+        // Both arms (a `claimed` source and the exact retry from `awaiting_approval`) require the claim generation and
+        // the gate's presentation id, as the api's admitRetainedHandoff (workersvc/retained_handoff.go) does.
+        const owned = this.ownershipByRun.get(runId);
+        const exact = owned?.generation === body.claim_generation && this.gateByRun.get(runId)?.currentId === body.presentation_id;
+        if (!exact || (rowStatus !== "claimed" && rowStatus !== "awaiting_approval")) return refuse("retained_handoff_refused");
+      }
+    }
     // Issue #4158 (opt-in, modelCrossCheckRunningRule): the api's SetRunRunning refuses a running
     // report for a human-gated cross-check run that holds a stored plan unless a bound approval for
     // the current gate revision applied.
@@ -2483,6 +2673,15 @@ export class FakeApi {
       gateRevision = verdict.revision;
       acceptedGate = verdict.gate;
     }
+    // The api's SetRunState (workersvc/service.go): an expected_gate_revision on a run whose stop_kind is not 'cancelled'
+    // is not applied on a non-admissible status (gateReportAdmissible), and a failed report carrying it is not applied
+    // unless stop_kind is 'plan_rejected'.
+    if (body.expected_gate_revision !== undefined && this.stopKindByRun.get(runId) !== "cancelled") {
+      const notApplied = () => send(res, 409, { applied: false, run: { id: runId, status: lastStatus ?? "running", hold_reason: null } });
+      if (lastStatus !== undefined && ["completed", "failed", "cancelled", "limit_wait", "pool_wait", "recovery_wait", "paused"].includes(lastStatus))
+        return notApplied();
+      if (body.status === "failed" && this.stopKindByRun.get(runId) !== "plan_rejected") return notApplied();
+    }
     if (this.planRevisionRetries && body.expected_gate_revision !== undefined &&
         body.expected_gate_revision !== this.gateByRun.get(runId)?.revision && !receiptReplay) {
       return send(res, 409, { reason: "stale_revision_source", run: { id: runId, status: lastStatus ?? "running" } });
@@ -2518,7 +2717,14 @@ export class FakeApi {
     this.states.push({ runId, body });
     this.requestLog.push(`state:${body.status}`);
     this.lastRecordedStatus.set(runId, body.status);
-    this.rowStatusByRun.set(runId, body.status);
+    // Issue #4939: a give-up report clears the stamp and leaves the row in the status it held (the api's SetRunCredentialSwitchFailed).
+    if (body.status !== "credential_switch_failed") this.rowStatusByRun.set(runId, body.status);
+    if (handoffFlag !== undefined) {
+      this.handoffRequests.push({ runId, flag: handoffFlag, body: structuredClone(body), outcome: "applied" });
+      // The api's flip: an applied S3 moves the ownership row to awaiting_approval at its generation.
+      const owned = this.ownershipByRun.get(runId);
+      if (handoffFlag === "S3" && owned?.httpStatus === 200) this.ownershipByRun.set(runId, { ...owned, status: "awaiting_approval" });
+    }
     if (body.status === "awaiting_approval" && typeof body.plan_md === "string" && body.plan_md !== "")
       this.storedPlanByRun.set(runId, body.plan_md);
     // SetRunAwaitingApproval clears auto_approve on every accepted park (PRD #71 M5 safety fix).
@@ -2579,7 +2785,26 @@ export class FakeApi {
       });
       if (answer) return send(res, answer.status, answer.body);
     }
+    // Issue #4939: the reconciliation snapshot (and a synthesized revision when no gate is modelled), then a scripted proof change
+    // and a stamp that lands right after this applied S2.
+    const reconciliation = this.reconciliationFor(runId, body);
+    if (reconciliation !== undefined && s2) {
+      const override = this.runningProofOverrides.get(runId);
+      if (override !== undefined && override.times > 0) {
+        override.times--;
+        for (const [key, value] of Object.entries(override.fields)) if (value === undefined) delete reconciliation[key]; else reconciliation[key] = value;
+      }
+    }
+    const stamp = s2 ? this.runningStamps.get(runId) : undefined;
+    if (stamp !== undefined) {
+      this.runningStamps.delete(runId);
+      this.requestCredentialSwitch(runId, stamp.generation, stamp.opId);
+    }
     send(res, 200, {
+      ...reconciliation,
+      ...(reconciliation !== undefined && gateRevision === undefined && body.status === "awaiting_approval" && typeof reconciliation.gate_revision === "number" && reconciliation.gate_revision > 0
+        ? { gate_revision: reconciliation.gate_revision } : {}),
+      ...(stamp !== undefined ? { credential_switch: { generation: stamp.generation, op_id: stamp.opId } } : {}),
       ...(this.checkedTransport && body.status === "awaiting_approval" ? {
         claim_generation: body.claim_generation, plan_cross_check_settled: true,
         lead_last_seq: Math.max(0, ...this.messages(runId).map((m) => m.seq)),

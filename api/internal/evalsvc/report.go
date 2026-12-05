@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -25,20 +24,23 @@ import (
 const CostNotice = "Only metered costs count toward the soft spend threshold. Subscription and unreported costs are unknown."
 
 type TrialView struct {
-	Disagree       *bool        `json:"disagree,omitempty"`
-	ID             uuid.UUID    `json:"id"`
-	Candidate      string       `json:"candidate"`
-	Ordinal        int32        `json:"ordinal"`
-	RunID          *uuid.UUID   `json:"run_id,omitempty"`
-	Status         string       `json:"status"`
-	FailureReason  *string      `json:"failure_reason,omitempty"`
-	QueueMS        *int64       `json:"queue_ms,omitempty"`
-	ActiveMS       *int64       `json:"active_ms,omitempty"`
-	ElapsedMS      *int64       `json:"elapsed_ms,omitempty"`
-	LimitWaitCount *int32       `json:"limit_wait_count,omitempty"`
-	CostStatus     *string      `json:"cost_status,omitempty"`
-	CostUSD        *json.Number `json:"cost_usd,omitempty"`
-	PatchSize      *int64       `json:"patch_size,omitempty"`
+	Holdout        *TrialHoldoutReport `json:"holdout,omitempty"`
+	ModelVerdict   *string             `json:"model_verdict,omitempty"`
+	JoinedVerdict  *string             `json:"joined_verdict,omitempty"`
+	Disagree       *bool               `json:"disagree,omitempty"`
+	ID             uuid.UUID           `json:"id"`
+	Candidate      string              `json:"candidate"`
+	Ordinal        int32               `json:"ordinal"`
+	RunID          *uuid.UUID          `json:"run_id,omitempty"`
+	Status         string              `json:"status"`
+	FailureReason  *string             `json:"failure_reason,omitempty"`
+	QueueMS        *int64              `json:"queue_ms,omitempty"`
+	ActiveMS       *int64              `json:"active_ms,omitempty"`
+	ElapsedMS      *int64              `json:"elapsed_ms,omitempty"`
+	LimitWaitCount *int32              `json:"limit_wait_count,omitempty"`
+	CostStatus     *string             `json:"cost_status,omitempty"`
+	CostUSD        *json.Number        `json:"cost_usd,omitempty"`
+	PatchSize      *int64              `json:"patch_size,omitempty"`
 }
 
 func listTrialViews(ctx context.Context, db store.DBTX, row store.Eval) ([]TrialView, error) {
@@ -154,11 +156,18 @@ type CandidateReport struct {
 }
 
 type PublicationReport struct {
-	TrialID        uuid.UUID            `json:"trial_id"`
-	Stage          string               `json:"stage"`
-	Reason         string               `json:"reason,omitempty"`
-	DraftURL       string               `json:"draft_url,omitempty"`
-	CIOnLiveTarget *PublicationCIReport `json:"ci_on_live_target,omitempty"`
+	TrialID        uuid.UUID                 `json:"trial_id"`
+	Stage          string                    `json:"stage"`
+	Reason         string                    `json:"reason,omitempty"`
+	RenameCleanup  *PublicationRenameCleanup `json:"rename_cleanup,omitempty"`
+	CIOnLiveTarget *PublicationCIReport      `json:"ci_on_live_target,omitempty"`
+}
+
+type PublicationRenameCleanup struct {
+	PublicationID uuid.UUID `json:"publication_id"`
+	SourceRef     string    `json:"source_ref"`
+	RepositoryID  string    `json:"repository_id"`
+	ForgeOrigin   string    `json:"forge_origin"`
 }
 
 const publicationCINotice = "CI on live target records observed check evidence. A target move and return between polls can go undetected. The tested merge SHA is unknown."
@@ -217,6 +226,11 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 		return Report{}, err
 	}
 	report := Report{View: view, CostNotice: CostNotice, TimingNotice: "Active time includes any usage-limit waits."}
+	var attached bool
+	if err := tx.QueryRow(ctx, `SELECT holdout_version IS NOT NULL FROM evals WHERE id=$1 AND owner_user_id=$2`,
+		id, owner).Scan(&attached); err != nil {
+		return Report{}, err
+	}
 	grading := view.AdmissionSummary.Grading != nil
 	results := make(map[uuid.UUID]trialGradeResults)
 	if grading {
@@ -280,6 +294,11 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 			}
 		}
 	}
+	if attached {
+		if err := attachTrialHoldoutReport(ctx, tx, owner, id, crossEnabled, grading && (view.Status == "running" || view.Status == "grading"), results, report.Trials); err != nil {
+			return Report{}, err
+		}
+	}
 	candidates := view.AdmissionSummary.Candidates
 	if len(candidates) == 0 && view.AdmissionSummary.Candidate != nil {
 		candidates = []AdmissionCandidate{{Candidate: *view.AdmissionSummary.Candidate}}
@@ -291,6 +310,10 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 		}
 		for _, t := range view.Trials {
 			if t.Candidate != c.Label {
+				continue
+			}
+			if attached {
+				countJoinedHoldoutTrial(&count, t)
 				continue
 			}
 			if grading {
@@ -313,15 +336,8 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 				count.Denominator++
 			}
 		}
-		if grading {
-			switch {
-			case count.Passes < count.Denominator:
-				count.AllTrialsPassed = "no"
-			case count.Ungraded != 0 || count.Pending != 0 || count.Denominator == 0:
-				count.AllTrialsPassed = "unavailable"
-			default:
-				count.AllTrialsPassed = "yes"
-			}
+		if grading || attached {
+			count.AllTrialsPassed = allTrialsPassed(count)
 		}
 		report.Counts = append(report.Counts, count)
 	}
@@ -329,6 +345,17 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 		return Report{}, err
 	}
 	return report, nil
+}
+
+func allTrialsPassed(count CandidateReport) string {
+	switch {
+	case count.Passes < count.Denominator:
+		return "no"
+	case count.Ungraded != 0 || count.Pending != 0 || count.Denominator == 0:
+		return "unavailable"
+	default:
+		return "yes"
+	}
 }
 
 func addPublicationReport(ctx context.Context, q *store.Queries, owner uuid.UUID, report *Report) error {
@@ -370,7 +397,13 @@ func addPublicationReport(ctx context.Context, q *store.Queries, owner uuid.UUID
 	}
 	for _, row := range rows {
 		entry := PublicationReport{
-			TrialID: row.TrialID, Stage: row.Stage, Reason: strings.TrimPrefix(row.Reason.String, deletePending), DraftURL: publicationReportURL(row),
+			TrialID: row.TrialID, Stage: row.Stage, Reason: strings.TrimPrefix(row.Reason.String, deletePending),
+		}
+		if heldForDraftRename(row) {
+			entry.RenameCleanup = &PublicationRenameCleanup{
+				PublicationID: row.ID, SourceRef: row.SourceRef,
+				RepositoryID: strconv.FormatInt(row.ForgeProjectID, 10), ForgeOrigin: row.ForgeOrigin,
+			}
 		}
 		if len(expected) != 0 && hasPublicationDraft(row) {
 			entry.CIOnLiveTarget = publicationCIReport(row, expected, checksByPublication[row.ID])
@@ -450,36 +483,6 @@ func validPublicationRepoPath(path string) bool {
 func validPublicationTargetRef(ref string) bool {
 	return len(ref) <= 1024 && strings.HasPrefix(ref, "refs/heads/") &&
 		safePublicationText(ref) && plumbing.ReferenceName(ref).Validate() == nil
-}
-
-var publicationPullPath = regexp.MustCompile(`^/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+/pull/[1-9][0-9]*$`)
-
-func publicationReportURL(row store.EvalPublication) string {
-	if !hasPublicationDraft(row) {
-		return ""
-	}
-	web, err := url.Parse(row.PrUrl.String)
-	if err != nil || web.Scheme != "https" || web.User != nil || web.RawPath != "" ||
-		web.ForceQuery || web.RawQuery != "" || web.Fragment != "" || !publicationPullPath.MatchString(web.Path) ||
-		!strings.HasSuffix(web.Path, "/pull/"+strconv.FormatInt(row.PrNumber.Int64, 10)) {
-		return ""
-	}
-	for _, segment := range strings.Split(web.Path, "/") {
-		if segment == "." || segment == ".." {
-			return ""
-		}
-	}
-	host := strings.TrimPrefix(row.ForgeOrigin, "https://")
-	switch {
-	case host == "api.github.com":
-		host = "github.com"
-	case strings.HasPrefix(host, "api.") && strings.HasSuffix(web.Hostname(), ".ghe.com"):
-		host = strings.TrimPrefix(host, "api.")
-	}
-	if !strings.EqualFold(host, web.Host) {
-		return ""
-	}
-	return web.String()
 }
 
 func countGradedTrial(count *CandidateReport, t TrialView, verdict string) {

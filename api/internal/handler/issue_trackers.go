@@ -23,6 +23,7 @@ type issueTrackerConnectionDTO struct {
 	BaseURL        string    `json:"base_url"`
 	AccountID      string    `json:"account_id"`
 	AccountLogin   string    `json:"account_login"`
+	WorkspaceID    string    `json:"workspace_id,omitempty"`
 	CreatedAt      time.Time `json:"created_at"`
 	LastVerifiedAt time.Time `json:"last_verified_at"`
 }
@@ -42,7 +43,7 @@ func cleanTrackerText(s string) string {
 func toIssueTrackerConnectionDTO(c issuetrackersvc.Connection) issueTrackerConnectionDTO {
 	return issueTrackerConnectionDTO{
 		ID: c.ID, Kind: c.Kind, BaseURL: c.BaseURL, AccountID: c.AccountID,
-		AccountLogin: c.AccountLogin, CreatedAt: c.CreatedAt, LastVerifiedAt: c.LastVerifiedAt,
+		AccountLogin: c.AccountLogin, WorkspaceID: c.WorkspaceID, CreatedAt: c.CreatedAt, LastVerifiedAt: c.LastVerifiedAt,
 	}
 }
 
@@ -110,6 +111,9 @@ type createIssueTrackerConnectionRequest struct {
 	Kind    string `json:"kind"`
 	BaseURL string `json:"base_url"`
 	Token   string `json:"token"`
+	// WorkspaceID names the workspace to bind the connection to, for a kind whose
+	// account belongs to several (Asana). Omit it otherwise.
+	WorkspaceID string `json:"workspace_id,omitempty"`
 }
 
 type linkRepoToIssueTrackerRequest struct {
@@ -170,7 +174,7 @@ func (h *Handler) CreateIssueTrackerConnection(w http.ResponseWriter, r *http.Re
 		httpx.Error(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	conn, err := svc.Connect(r.Context(), userID, req.Kind, req.BaseURL, req.Token)
+	conn, err := svc.Connect(r.Context(), userID, req.Kind, req.BaseURL, req.Token, issuetrackersvc.WithWorkspace(req.WorkspaceID))
 	if err != nil {
 		writeIssueTrackerError(w, err)
 		return
@@ -299,23 +303,25 @@ func (h *Handler) LinkRepoToIssueTracker(w http.ResponseWriter, r *http.Request)
 	}})
 }
 
-// IssueTrackerConfig exposes what the connect and link screens need to offer only valid
-// choices: the operator's issue tracker base URL allowlist (a separate list from the
-// forge's) and the supported kinds. Read-only config, nothing secret. The allowlist is
-// always an array, never null, so the web can tell "an operator must set it" from a
-// missing field.
+// IssueTrackerConfig returns the operator's allowlist and the URLs each supported
+// kind can use. An empty allowlist is encoded as an empty array.
 func (h *Handler) IssueTrackerConfig(w http.ResponseWriter, r *http.Request) {
 	allowed := h.cfg.IssueTrackerAllowedBaseURLs
 	if allowed == nil {
 		allowed = []string{}
 	}
 	kinds := issuetracker.SupportedKinds()
-	names := make([]string, 0, len(kinds))
-	for _, k := range kinds {
-		names = append(names, string(k))
+	byKind := make(map[issuetracker.Kind][]string)
+	for _, kind := range kinds {
+		for _, base := range allowed {
+			if issuetracker.ValidBaseURLFor(kind, base) {
+				byKind[kind] = append(byKind[kind], base)
+			}
+		}
 	}
 	httpx.JSON(w, http.StatusOK, map[string]any{
 		"allowed_base_urls": allowed,
-		"kinds":             names,
+		"kinds":             kinds,
+		"base_urls_by_kind": byKind,
 	})
 }

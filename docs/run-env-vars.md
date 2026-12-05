@@ -174,6 +174,25 @@ terminal preservation packs, recovery archives and the preserved patch.
   final push the run fails as `push_secret_blocked`; a checkpoint hit is held by
   the existing secret-remediation hold. A secret that is a common word can
   trigger this; pick a longer value.
+- When a held checkpoint's first finding is a run-variable match, the run's activity feed
+  says which variable, for example
+  `checkpoint publish skipped: secret_remediation_pending (finding_on_source: exact-value match of run variable API_TOKEN, commit 1a2b3c4d5e6f, scanned tip, introducing commit unknown)`.
+  It names the reason class, the variable **name** (only one of this run's secret
+  variables; the line reads `exact-value match of a run variable` when a name cannot be
+  shown) and a 12-character commit, never the value or a path. The commit
+  is not always the one that added the value, so a qualifier follows it when the
+  worker could not tell:
+  - no qualifier: the matched object is itself a commit;
+  - `commit returned by object-history lookup`: the first commit the bounded
+    history lookup returned for the matched object;
+  - `scanned tip, introducing commit unknown`: that lookup returned nothing or
+    did not finish, so the commit is the scanned tip;
+  - `commit changes this path, introducing commit unknown`: the match was in a
+    path name, and the commit changes that path.
+
+  The same detector and qualifiers appear in the evidence of an adoption-refusal
+  park; see [What held the adoption](run-recovery-wait.md#retained-recovery-adoption-failed)
+  and [Publication withheld](run-health.md#publication-withheld).
 - The scan **fails closed**. If it cannot prove a range clean (a timeout, an
   unreadable range, a scanner error, or the run's secret history cannot be
   looked up), a checkpoint, pack or recovery upload is withheld and retried
@@ -221,8 +240,14 @@ terminal preservation packs, recovery archives and the preserved patch.
   inference evidence, and a proposal's repo path and id pass the run's redactor
   (a quoted path is decoded first). Park and recovery reports carry only fixed
   values (cause and reason codes, counts, SHAs, booleans, rate-limit type and
-  reset time), never run variables. Judge and task-review runs never receive
-  variables.
+  reset time), never run variables, with one exception: the evidence of a
+  `retained_recovery_adoption_failed` park held for secret remediation can
+  name one of the run's secret variables by its **name**, never its value or a
+  path. The API keeps the name only when it matches a secret delivery receipt of
+  that run (otherwise the name is omitted and the rest of the record kept), and
+  shows it only to the run owner on the single-run read; see
+  [What held the adoption](run-recovery-wait.md#retained-recovery-adoption-failed).
+  Judge and task-review runs never receive variables.
 - A worker that must look up a finished run's secrets is served them only while
   the run is active or a publication of its work is still in flight. A cross-check
   child is served only while its check is open and before its deadline, or while
@@ -306,7 +331,7 @@ denied:
 - Prefixes: `UZI_`, `CLAUDE_`, `ANTHROPIC_`, `CODEX_`, `OPENAI_`, `MCP_`,
   `DISABLE_`, `GH_`, `GITHUB_`, `GITLAB_`, `GLAB_`, `GIT_`, `SSH_`, `LD_`,
   `DYLD_`, `BASH_`, `XDG_`, `SSL_CERT_`, `PYTHON`, `PERL5`, `NIX_`, `DEVBOX_`,
-  `BUN_`, `CCR_`, `SELF_HOSTED_RUNNER_`, `BUGHUNTER_`, `_CLAUDE_`, `ANT_OTEL_`,
+  `BUN_`, `CCR_`, `SELF_HOSTED_RUNNER_`, `SELF_HOSTED_AGENT_PROXY_`, `BUGHUNTER_`, `_CLAUDE_`, `ANT_OTEL_`,
   `ANT_CLAUDE_`, `OTEL_LOG_`, `LC_`, `GCM_`, `OTEL_EXPORTER_OTLP_`,
   `GCE_METADATA_`, `AWS_ENDPOINT_URL_BEDROCK` (which also covers
   `AWS_ENDPOINT_URL_BEDROCK_AGENT*`), `AWS_ENDPOINT_URL_` (every per-service
@@ -319,6 +344,9 @@ denied:
   `PATH`, `HOME`, `TMPDIR`, `SHELL`, `DOCKER_HOST`, `DOCKER_CONFIG`, `GOFLAGS`,
   `NODE`, `NODE_OPTIONS`, `UV_USE_IO_URING`, `JAVA_TOOL_OPTIONS`, `NETRC`,
   `CURL_CA_BUNDLE`, `RUBYOPT`.
+- Forge credentials: the `GH_`, `GITHUB_`, `GITLAB_` and `GLAB_` prefixes above,
+  plus `AZURE_DEVOPS_EXT_PAT`, `BITBUCKET_TOKEN` and `GITEA_TOKEN`. Only the worker
+  holds a forge credential.
 - Network and cloud endpoint settings the harness reads, such as
   `AWS_EC2_METADATA_SERVICE_ENDPOINT`, `AWS_ENDPOINT_URL` (the global AWS
   endpoint override also routes Bedrock traffic), `AWS_ENDPOINT_URL_STS`,

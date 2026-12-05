@@ -29,8 +29,10 @@ type liveStore struct {
 	*fakeNotifStore
 	row *store.SlackRunMessage
 
-	// slackID is the owner's current resolved Slack id ("" = no deliverable link).
+	// slackID is the owner's current resolved Slack id ("" = no deliverable link); slackByUser
+	// overrides it for the owners it names.
 	slackID       string
+	slackByUser   map[uuid.UUID]string
 	deliveryErr   error
 	deliveryFn    func(call int) (pgtype.Text, error)
 	deliveryCalls int
@@ -48,13 +50,16 @@ type liveStore struct {
 	gateSetIf []store.SetSlackRunGateIfParams
 }
 
-func (l *liveStore) GetSlackDeliveryForUser(context.Context, uuid.UUID) (pgtype.Text, error) {
+func (l *liveStore) GetSlackDeliveryForUser(_ context.Context, user uuid.UUID) (pgtype.Text, error) {
 	l.deliveryCalls++
 	if l.deliveryFn != nil {
 		return l.deliveryFn(l.deliveryCalls)
 	}
 	if l.deliveryErr != nil {
 		return pgtype.Text{}, l.deliveryErr
+	}
+	if id, ok := l.slackByUser[user]; ok {
+		return txt(id), nil
 	}
 	if l.slackID == "" {
 		return pgtype.Text{}, pgx.ErrNoRows
@@ -220,8 +225,20 @@ func (l *liveStore) SetSlackRunQuestion(_ context.Context, a store.SetSlackRunQu
 	if !l.fenced("SetSlackRunQuestion", a.ChannelID, a.RootTs) {
 		return store.SlackRunMessage{}, pgx.ErrNoRows
 	}
-	l.row.QuestionID, l.row.QuestionTs = a.QuestionID, a.QuestionTs
+	l.row.QuestionID, l.row.QuestionTs, l.row.QuestionDigest = a.QuestionID, a.QuestionTs, a.QuestionDigest
 	return *l.row, nil
+}
+
+func (l *liveStore) ClearSlackRunQuestionIf(_ context.Context, a store.ClearSlackRunQuestionIfParams) (store.SlackRunMessage, error) {
+	if !l.fenced("ClearSlackRunQuestionIf", a.ChannelID, a.RootTs) {
+		return store.SlackRunMessage{}, pgx.ErrNoRows
+	}
+	r := l.row
+	if !r.QuestionID.Valid || r.QuestionID.String != a.QuestionID || !r.QuestionTs.Valid || r.QuestionTs.String != a.QuestionTs {
+		return store.SlackRunMessage{}, pgx.ErrNoRows
+	}
+	r.QuestionID, r.QuestionTs, r.QuestionDigest = pgtype.Text{}, pgtype.Text{}, pgtype.Text{}
+	return *r, nil
 }
 
 func (l *liveStore) SetSlackRunMilestoneNotified(_ context.Context, a store.SetSlackRunMilestoneNotifiedParams) (store.SlackRunMessage, error) {

@@ -228,6 +228,10 @@ type Handler struct {
 	// slacksvc linker in main; nil (tests, or Slack off) makes those endpoints
 	// report Slack as unavailable rather than panic.
 	slackLinker SlackLinker
+	// slackTZRefresher fetches the owner's Slack time zone (PRD #4850). Optional: wired via
+	// SetSlackTZRefresher in main, where it fetches only while Slack is enabled; nil (tests) means a
+	// prefs save never fetches.
+	slackTZRefresher func(ctx context.Context, userID uuid.UUID) error
 	// onSlackLinkChanged is told, after a write to a user's Slack link or active flag has been
 	// attempted, which Slack ids it may have moved between and whose link it was (PRD #4848): the
 	// Slack App Home re-checks every view it holds for them. Wired in main via
@@ -513,6 +517,15 @@ type SlackLinker interface {
 // endpoints then report Slack as unavailable.
 func (h *Handler) SetSlackLinker(l SlackLinker) { h.slackLinker = l }
 
+// SetSlackTZRefresher wires the Slack time zone fetch in after construction (PRD #4850). A prefs
+// save that sets quiet hours calls it once, bounded by a short timeout, when the owner has no
+// fetch attempt for their current Slack account, so the response carries the zone the quiet hours
+// will be read in. Safe to leave unset (tests, Slack off): the save then never fetches and the
+// response shows whatever zone is already stored.
+func (h *Handler) SetSlackTZRefresher(fn func(ctx context.Context, userID uuid.UUID) error) {
+	h.slackTZRefresher = fn
+}
+
 // SetSlackLinkChangedHook wires the post-commit hook the Slack App Home listens on for changes to
 // a user's Slack link (PRD #4848): the manual override and account (de)activation. fn receives the
 // non-empty, de-duplicated Slack ids the write may have moved between and the owner's user id. It
@@ -759,8 +772,7 @@ func New(pool *pgxpool.Pool, q *store.Queries, cfg config.Config, box *secretbox
 	scheduler.SetCIRepair(schedsvc.CIRepairConfig{MaxJobs: cfg.CIFixMaxJobs, LogTailBytes: cfg.CIFixLogTailBytes, MaxAttempts: cfg.CIAutofixMaxAttempts, ConfigPaths: cfg.CIAutofixConfigPaths, ArtifactMaxFiles: cfg.CIArtifactMaxFiles, ArtifactMaxBytes: cfg.CIArtifactMaxBytes})
 	hd := &Handler{pool: pool, q: q, cfg: cfg, box: box, svc: svc, wsvc: wsvc, pcheck: pcheck, hub: h, settings: set, scheduler: scheduler, forgeMemo: forgememo.New(forgeMemoEntries, forgeMemoMaxBytes), forgeBudget: newForgeBudget(cfg.ForgeInteractiveRateMax, time.Now), version: "dev", now: time.Now, startedAt: time.Now()}
 	if pool != nil {
-		hd.analyticsDeps = newAnalyticsDeps(pool)
-		hd.analyticsDeps.historyRetention = cfg.HistoryRetention
+		hd.analyticsDeps = newAnalyticsDeps(pool, cfg.HistoryRetention)
 	}
 	if pool != nil && svc != nil && wsvc != nil {
 		hd.evalSvc = evalsvc.New(pool, svc, wsvc)

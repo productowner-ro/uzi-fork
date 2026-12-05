@@ -7,6 +7,8 @@ import type { PlanningCaptureTiming, PlanningTimingSink, RemediationRestrictionP
 import { FreshConfigLockedError, FreshSeedError } from "./git.js";
 import { FreshAbandoned, FreshNoAuthority, FreshUnresolved, abandonFresh, classifyFreshState, commitFreshReceipt, decodeFreshResumeClaim, isFreshPreSeedAck, preemptFresh, produceFreshAttemptId, seedFresh, type FreshAbandonOutcome, type FreshDeps, type FreshResumeClaim } from "./fresh-resume.js";
 import type { FreshResumeState } from "./client.js";
+import { CustodyAuthority, CustodyFenceRefusal } from "./custody-authority.js";
+import { retainedHandoffReport } from "./retained-handoff.js";
 import { freshJournalJson, type FreshJournal } from "./fresh-journal.js";
 import { policyOwnershipGeneration, type CurrentPolicyAuthority } from "./policy-resolve.js";
 import { RESUME_LINEAGE_BREAK_EVENT } from "./harness-messages.js";
@@ -29,6 +31,7 @@ import { isParkAnswer } from "./park-run.js";
 import { PolicyContextRefusal, TrustedExecutionRefusal, legacyTrustedExecutionRefusal } from "./trusted-execution-refusal.js";
 import { AsyncResource } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import fs from "node:fs/promises";
 import os from "node:os";
 import { basename as pathBasename, dirname as pathDirname, join, resolve as resolvePath } from "node:path";
@@ -40,8 +43,8 @@ import { PhaseSwitchUnverifiedError, type PhaseSettings, type PhaseSwitchCause }
 import type { BaseAttestationHoldOutcome, PhaseSwitchHoldOutcome, MemoryIncarnation, MemoryParkReference, WorkerMemoryPressureResult } from "./protocol.js";
 import { BASE_ATTESTATION_HOLD_REASON, PHASE_SWITCH_HOLD_REASON, CAPABILITY_INFERENCE_EVIDENCE_FEATURE, CHECKPOINT_PUBLICATION_WITHHELD_FEATURE, PLAN_AGENT_SOURCE_FEATURE, REPO_AGENT_SOURCE_FEATURE, REPO_AGENT_SOURCE_HOLD_REASON } from "./protocol.js";
 import { PublicationContextLatch, publicationContextReason } from "./publication-context.js";
-import { RequestError, ReportPreconditionError, SpendLimitParkUnsupportedError, StateReportUnappliedError, isRunOwnershipLost, isTransient, isTransientStatus, HELD_PUBLICATION_FEATURE, CHECKPOINT_PUBLISH_TIMEOUT_MS, CREDENTIAL_SWITCH_HOLD_FEATURE, CLARIFICATION_REVISION_SETTLEMENT_FEATURE, FOLLOWUP_FINALIZE_ADMISSION_FEATURE, isFollowupFinalizeUnsupported } from "./client.js";
-import type { ClarificationSettlement } from "./protocol.js";
+import { RetainedHandoffSendError, RequestError, ReportPreconditionError, SpendLimitParkUnsupportedError, StateReportUnappliedError, isRunOwnershipLost, isTransient, isTransientStatus, HELD_PUBLICATION_FEATURE, CHECKPOINT_PUBLISH_TIMEOUT_MS, CREDENTIAL_SWITCH_HOLD_FEATURE, CLARIFICATION_REVISION_SETTLEMENT_FEATURE, FOLLOWUP_FINALIZE_ADMISSION_FEATURE, isFollowupFinalizeUnsupported } from "./client.js";
+import type { ClarificationSettlement, PlanCrossCheckReconciliation } from "./protocol.js";
 import { RecoveryClosureLimitError, recoveryClosureLimitDetail, formatRecoveryDecodedLimit } from "./recovery-closure.js";
 import { MaintenanceBudget, RetainedSwitchSettlement } from "./maintenance-budget.js";
 import { MaintenanceResources } from "./recovery-maintenance.js";
@@ -66,6 +69,7 @@ import {
   formatRetainedRecoveryDiagnostic,
   annotateRetainedSuccessorError,
   retainedAdoptionRefusal,
+  retainedAdoptionRoot,
   gitBasicCredential,
   isNonFastForwardRejection,
   isPushProtectionRejection,
@@ -75,6 +79,16 @@ import {
   capReviewDiff,
 } from "./git.js";
 import type { SecretFinding } from "./secret-scan-guard.js";
+import {
+  holdDedupeKey,
+  holdFeedSuffix,
+  parkEvidenceWire,
+  persistLogEntries,
+  strongerHold,
+  type EvidenceContext,
+  type ParkEvidenceWire,
+  type RemediationHold,
+} from "./remediation-hold-evidence.js";
 import {
   buildSecretRemediationFollowUp,
   renderRuleIds,
@@ -328,7 +342,7 @@ import {
   type ReconcileResult,
 } from "./pr-description-publisher.js";
 import { linkedIssueKey, linkedIssueLabel } from "./linked-issue.js";
-import { closingDirectiveFor, escapeInline, nonClosingTitle, renderCompletionBlock, type KindSection } from "./pr-description.js";
+import { closingDirectiveFor, codeCrossCheckFeedLine, escapeInline, nonClosingTitle, renderCompletionBlock, type KindSection } from "./pr-description.js";
 import type { CompletionQuestionTrigger } from "./completion-attempt.js";
 import type { SummaryRunner } from "./summary-runner.js";
 import { NowSummaryController, holdContextCallbacks, nowSummaryCodexClaim } from "./now-summary.js";
@@ -1015,21 +1029,53 @@ function publishSkipLabel(raw: unknown): PublishSkipLabel {
  *  `rejected` = a non-2xx, `aborted` = the caller's signal (permit/deadline/tick) aborted OR the throw
  *  was an AbortError even with no aborted signal (e.g. the client's own request timeout) — silent on
  *  the feed either way; the shutdown sink names the latter `publish_error`, since its permit did not
- *  expire — `secret_remediation_pending` is a local hold before packing or upload, and
+ *  expire — `secret_remediation_pending` is a local hold before packing or upload (its feed line names the
+ *  hold's closed reason class and at most one validated finding record: detector, rule id or declared variable
+ *  NAME, 12-hex commit and a fixed qualifier; never a path, a message or a value, issue #4918), and
  *  `error` = any other throw. */
 type PublishFailClass = "secret_remediation_pending" | "preservation_refused" | "no_local_tip" | "skipped" | "rejected" | "aborted" | "scratch_publication_refused" | "error";
+
+/** Issue #4918: the most distinct `secret_remediation_pending` hold lines a routine publish shows on the feed between
+ *  confirmed publishes; the next one shows {@link REMEDIATION_FEED_CAP_NOTICE} once, the rest only the run log. */
+const REMEDIATION_FEED_ROUTINE_KEY_CAP = 16;
+const REMEDIATION_FEED_CAP_NOTICE =
+  "checkpoint publish skipped: secret_remediation_pending (further routine holds not shown until the next publish)";
 
 /** Local refusal before any checkpoint pack producer or broker attempt. */
 class OrdinaryOwnerPaused extends Error {}
 
-class SecretRemediationPendingError extends Error {}
+/**
+ * A checkpoint or push candidate is held under secret-scan remediation. Control flow is decided by the throw alone.
+ * Issue #4918: `hold` is the DIAGNOSTIC description of why (a closed reason class plus the scanner's findings,
+ * see remediation-hold-evidence.ts), stored NON-ENUMERABLE so no JSON serialisation or log field can carry a
+ * finding. Nothing reads it to decide a hold; an unclassifiable hold is `{}`.
+ */
+class SecretRemediationPendingError extends Error {
+  declare readonly hold: RemediationHold;
+  constructor(hold: RemediationHold, message?: string) {
+    super(message);
+    Object.defineProperty(this, "hold", { value: hold, enumerable: false, writable: false, configurable: false });
+  }
+}
+
+/** Issue #4918: a caller-owned slot a remediation admission writes its hold into BEFORE it throws, so a later error
+ *  that replaces the throw (a failing persistence in its `finally`) cannot hide why the candidate was held. */
+interface RemediationHoldSink { hold?: RemediationHold }
+
+/** Issue #4918: which persistence caller wrote flagged commits, named on the run log's persistence line. Closed set. */
+type RemediationPersistCallSite =
+  | "launch_scan" | "checkpoint_scan" | "midrun_gate" | "preexit_gate" | "bridge_preflight" | "bridge_tracking"
+  | "finalize_push" | "checkpoint_hold" | "checkpoint_pack" | "adoption_callback";
+
+/** The trailing options of the persistence helpers and the candidate admission (issue #4918). */
+interface RemediationPersistOptions { callSite: RemediationPersistCallSite }
 
 /** The exact-key push scan found the run's provider key in (or could not clear) the objects about to be
  *  uploaded. A subclass, so every existing catch of SecretRemediationPendingError classifies it
  *  (finalize: push_secret_blocked; checkpoint: secret_remediation_pending). The message is fixed text:
  *  it never carries a matched byte, a path or a key form. */
 class ProviderKeyBlockedError extends SecretRemediationPendingError {
-  constructor() { super("provider key scan blocked the upload"); this.name = "ProviderKeyBlockedError"; }
+  constructor(hold: RemediationHold) { super(hold, "provider key scan blocked the upload"); this.name = "ProviderKeyBlockedError"; }
 }
 
 /** The run's provider key forms, `[]` for a vendor run. `RunFlight.providerKeyForms` is required and buildFlight
@@ -1041,11 +1087,18 @@ const keyFormsOf = (flight: Pick<RunFlight, "providerKeyForms">): readonly strin
  *  (finalize: push_secret_blocked; checkpoint: secret_remediation_pending). `findings` name the variables
  *  and carry no value; the message is fixed text. */
 class RunEnvBlockedError extends SecretRemediationPendingError {
-  constructor(readonly findings: SecretFinding[], readonly tip: string) {
-    super("run variable scan blocked the upload");
+  constructor(readonly findings: SecretFinding[], readonly tip: string, hold: RemediationHold) {
+    super(hold, "run variable scan blocked the upload");
     this.name = "RunEnvBlockedError";
   }
 }
+
+/** Issue #4918: the evidence context for one run: its text redactor (fail closed when a hand-built flight has none, so
+ *  every validated field is dropped rather than shown unredacted) and the variable names its claim declares. */
+const evidenceContextOf = (flight: Pick<RunFlight, "redactText" | "scanNeedles">): EvidenceContext => ({
+  redact: typeof flight.redactText === "function" ? flight.redactText : () => "",
+  declaredVariables: new Set(needlesOf(flight).map((n) => n.name)),
+});
 
 /** The run's scan needles, `[]` when the claim carried no secret variable, when its forms were over budget (no
  *  needle set exists then: consumers must check `flight.scanOverBudget` first) or on a hand-built test flight. */
@@ -1492,6 +1545,31 @@ export class RetainedRecoveryStop extends Error {
 
 class RetainedRecoveryCancelled extends RetainedRecoveryStop {}
 
+/** Issue #4939: a human-approved cross-checked plan gate whose `running` confirmation (the flagged report that proves the exact
+ *  claim, the presented gate and no pending switch) never came back confirmed. Nothing implementation-shaped has started: the
+ *  flight takes the ordinary retained-recovery stop (clone, HOME and custody kept, no failed report). `why` names the cause for
+ *  the log only; the message stays the parent's. */
+class ApprovedRunningUnconfirmedStop extends RetainedRecoveryStop {
+  constructor(readonly why: string, options?: ErrorOptions) { super(options); this.name = "ApprovedRunningUnconfirmedStop"; }
+}
+
+/** Issue #4939: the errors the approved-running confirmation mapping constructed itself. checkedFailure rethrows a member
+ *  unchanged, so a checked human gate never rewraps it into a plan cross-check failure. */
+const APPROVED_RUNNING_ERRORS = new WeakSet<object>();
+
+/** The gate presentation a confirmed `running` must echo: the applied awaiting_approval ACK of the gate the human approved. */
+interface PresentedGateProof {
+  reconciliation: PlanCrossCheckReconciliation | undefined;
+  gateRevision: number | undefined;
+  presentationId: string | undefined;
+}
+
+/** Issue #4939: set when a human approve is taken on a Claude cross-checked gate and cleared only by a confirmed `running`. */
+interface ImplementationAdmission {
+  pending: boolean;
+  presentedProof: PresentedGateProof;
+}
+
 /** issue #3644: a nonterminal stop decided by the independent-restore route (a composite, a refusal, a seed that refused, or an
  *  eligible verdict with the restore disabled). The discovery catch rethrows it untouched: it is never a discovery failure and
  *  never reported. */
@@ -1586,6 +1664,32 @@ const GUIDANCE_FLUSH_MS = 10_000;
 /** A restricted root that is not divergent from the source: an ancestor is active remediation, anything else unknown. */
 function relationRefusal(relation: "ancestor" | "unknown"): RetainedAdoptionRefusal {
   return relation === "ancestor" ? "secret_remediation_active" : "remediation_proof_unknown";
+}
+
+/** Issue #4918: the api accepts `recovery_detail_reason` and `recovery_detail_finding` on a retained adoption-failure
+ *  park. An older api 400s the fields. */
+const RETAINED_ADOPTION_EVIDENCE_FEATURE = "recovery_detail_evidence_v1";
+
+/** The hold a refusal classified by git alone explains: the active class names the restricted root git found, the
+ *  unknown class an unavailable proof; an active refusal without a root, and no refusal, explain nothing. */
+function adoptionHoldOf(refusal: RetainedAdoptionRefusal | undefined, root: string | undefined): RemediationHold | undefined {
+  if (refusal === "remediation_proof_unknown") return { reason: "proof_unavailable" };
+  return refusal === "secret_remediation_active" && root !== undefined ? { reason: "restricted_root_reachable", root } : undefined;
+}
+/** Issue #4918: the park's evidence fields for an adoption refusal, or `undefined` when the hold has no wire form or its
+ *  reason does not pair with the refusal detail it would ride (three active reasons with `secret_remediation_active`,
+ *  `proof_unavailable` with `remediation_proof_unknown`). Synchronous and bounded; never throws. */
+function adoptionEvidenceWire(detail: RetainedAdoptionRefusal, hold: RemediationHold | undefined,
+  ctx: EvidenceContext): ParkEvidenceWire | undefined {
+  if (hold === undefined) return undefined;
+  try {
+    const wire = parkEvidenceWire(hold, ctx);
+    const reason = wire.recovery_detail_reason;
+    if (reason === undefined) return undefined;
+    return (reason === "proof_unavailable") === (detail === "remediation_proof_unknown") ? wire : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 const RETAINED_ADOPTION_FAILED_FEATURE = "recovery_cause_retained_recovery_adoption_failed";
@@ -1812,8 +1916,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  * throw; this is the non-stale terminal case. Local, thrown and caught entirely within this file.
  */
 class RunningAckTerminalError extends Error {
-  constructor(readonly runStatus: string) {
-    super(`first running report refused with a terminal status (${runStatus})`);
+  constructor(readonly runStatus: string, site = "first running report") {
+    super(`${site} refused with a terminal status (${runStatus})`);
     this.name = "RunningAckTerminalError";
   }
 }
@@ -2024,8 +2128,8 @@ export function composeCIConfigGuardReason(paths: string[] | null, patchPreserve
 
 /**
  * PRD #974 M2 / issue #1932 — compose the actionable, capped `failure_reason` for a run whose
- * branch the worker's OWN pre-push secret scan (gitleaks default ruleset) flagged, so it was not
- * pushed. It is local-scan wording: it never claims GitHub Push Protection / GH013 (the real remote
+ * branch the worker's OWN pre-push secret scan (Gitleaks rules and exact-value matches) flagged,
+ * so it was not pushed. It is local-scan wording: it never claims GitHub Push Protection / GH013 (the real remote
  * rejection has its own fixed reason in `failPushSecretBlocked`). It NAMES the offending
  * commit + path(s) + rule id(s) (an "and N more" tail like composeWorkflowScopeReason) so a human
  * knows what to scrub, and — because the diff may carry the detected secret — states that the diff
@@ -2043,7 +2147,7 @@ export function composeLocalScanBlockedReason(
   opts: { redact?: (s: string) => string; withholdPaths?: boolean } = {},
 ): string {
   const prefix =
-    "This run's branch was not pushed: the worker's pre-push secret scan (gitleaks default ruleset) flagged ";
+    "This run's branch was not pushed: the worker's pre-push secret scan (Gitleaks rules and exact-value matches) flagged ";
   const suffix =
     ". The change is otherwise valid; a human can scrub the secret from the commit(s) and " +
     "land it. The diff is withheld because it may carry the detected secret; if a " +
@@ -2856,6 +2960,23 @@ type ClaimCheckpointEvidence = Readonly<{ tip?: string; attestedSource?: string;
 
 interface RunFlight {
   evalLeadConfig?: LeadConfigReporter;
+  /** Issue #4158: whether the flight's first `running` report was APPLIED (the retained same-gate handoff is
+   *  admitted only on an unapplied `claimed` answer). Recorded once, at the phaseClone report. */
+  runningAckApplied?: boolean;
+  /** Issue #4158: the register nonce current when this flight registered; the custody authority's identity proof. */
+  registerNonce?: string;
+  /** Issue #4158: set while an admitted retained same-gate handoff has handed the gate back and not yet re-entered
+   *  recovery. The pre-recovery control arms (a later unit) read it. */
+  handoffUnrecovered?: boolean;
+  /** Issue #4158: the gateResumes entry the admitted handoff re-presents (copied; the map entry is consumed). */
+  handoffGateResume?: GateResume;
+  /** Issue #4158: the approve the handoff applied; handed to the executor as RunContext.resumedGateVerdict. */
+  handoffVerdict?: Extract<PlanVerdict, { kind: "approve" }>;
+  /** Issue #4939: the implementation-admission latch. Armed when a human approve is taken on a Claude cross-checked gate; no
+   *  provider implementation turn starts while it is pending. `implementationAdmissionEverArmed` is never cleared, so the
+   *  executor guard keeps serving a switch that arrives after the latch cleared. */
+  implementationAdmission?: ImplementationAdmission;
+  implementationAdmissionEverArmed?: boolean;
   /** Per-writer attribution behind preserveRecoveryClone, preserveSession and keepGuardedInventoryOpen. */
   readonly retention: FlightRetention;
   registrationToken?: symbol;
@@ -3286,6 +3407,13 @@ interface RunFlight {
    *  the feed line so the ~20-min time-gated retry of a persistently-failing publish does
    *  not spam the feed. */
   reportedPublishOutcomes: Set<string>;
+  /** Issue #4918: the distinct `secret_remediation_pending` feed keys a ROUTINE publish (tick, milestone, iteration)
+   *  has shown since the last confirmed publish, capped at REMEDIATION_FEED_ROUTINE_KEY_CAP. A sink publish is never
+   *  counted here. Cleared with `reportedPublishOutcomes` by a confirmed publish. */
+  routineRemediationKeys?: Set<string>;
+  /** Issue #4918: the keys of the extra hold line shown when a failure REPLACED the typed hold error (see
+   *  reportReplacedRemediationHold); its own dedupe, so it never reads as a publish outcome. Cleared by a confirmed publish. */
+  replacedRemediationKeys?: Set<string>;
   /** Normalized preservation diagnostic attempts for this flight; never reset by publication. */
   reportedPreservationRefusals?: Set<string>;
   /** issue #1597 M2: the per-flight SINK GATE. Every path that moves the run's durable state while
@@ -3474,10 +3602,15 @@ interface RunFlight {
    *  mid-turn checkpoint scan saw a trusted finding whose every commit is above the floors. Only
    *  `runMidRunSecretRemediation` consumes it, at an admitted work-turn boundary, and it revalidates
    *  everything from scratch (the stored tip never scans or authorizes anything). `midRunSeq` numbers
-   *  observations; a newer arming replaces an older pending one. The done gate clears it. */
+   *  observations; a newer arming replaces an older pending one. The done gate clears it.
+   *  `knownEvidence` (issue #4918) = DIAGNOSTIC provenance of `known`, set beside every assignment of it: whether the
+   *  findings came from a fresh scan or from retained flagged commits still reachable ("record"), the tip that scan or
+   *  probe covered, and for "record" each retained commit's ancestry (`relations`, aligned with `known`). Only the
+   *  hold's reason class reads it; no guard does. An intent-restored state carries `{ from: "record" }` and no tip. */
   secretRemediation?: {
     attempts: number;
     known?: SecretFinding[];
+    knownEvidence?: { from: "scan" | "record"; tip?: string; relations?: Array<"ancestor" | "unknown"> };
     flaggedCommits?: string[];
     flaggedFindings?: SecretFinding[];
     blocked?: SecretFinding[];
@@ -3751,6 +3884,11 @@ export interface RunnerOptions {
   shutdownPublishTimeoutMs?: number;
   /** Delay between local recovery capture / state-report attempts (capped at 30s). */
   recoveryRetryMs?: number;
+  /** Issue #4158: the ownership re-read interval of an admitted retained same-gate handoff's approval wait.
+   *  Default 15 s (inside the worker's heartbeat window). */
+  handoffOwnershipIntervalMs?: number;
+  /** Test seam: the steering channel's applied-receipt give-up deadline in ms. */
+  steeringReceiptDeadlineMs?: number;
   /** TEST-ONLY budget for the single ambiguous completion-hold ownership read. */
   completionHoldReconcileTimeoutMs?: number;
   /** TEST-ONLY (issue #3252): an independent wall-clock bound for enterPhaseSwitchHold's unknown-outcome
@@ -3953,6 +4091,13 @@ export class RunRunner {
    *  and the settler that drives the api settle for them. Disabled without a worker token. */
   private readonly settlement: SettlementJournal;
   private readonly settler: PredecessorSettler;
+  /** Issue #4158: the runner-owned custody authority, attached to the single WorkerClient at construction so the
+   *  client's maintenance dispatch, the recovery coordinator and the settler all consult the same instance. */
+  private readonly custody = new CustodyAuthority();
+  /** Issue #4158: how often an admitted retained same-gate handoff re-reads the run's ownership while it waits. */
+  private readonly handoffOwnershipIntervalMs: number;
+  /** Test seam: the steering channel's applied-receipt give-up deadline (default is the channel's own). */
+  private readonly steeringReceiptDeadlineMs: number | undefined;
   /** issue #1751 M2 review — runs `fn` in the async context captured when this runner was
    *  constructed (permit-free), not the caller's. A live settle is triggered from inside Codex
    *  permits and the mid-turn tick, where GitCache's AsyncLocalStorage boundary scope is active;
@@ -4171,6 +4316,12 @@ export class RunRunner {
     opts: RunnerOptions = {},
   ) {
     this.authority = opts.authority;
+    // Issue #4158: the production WorkerClient always defines this. The optional call only lets the
+    // many hand-built test stub clients (which never reach the retained handoff) keep constructing a
+    // runner; a stub without it simply carries no custody authority.
+    (this.client as { attachCustodyAuthority?: WorkerClient["attachCustodyAuthority"] }).attachCustodyAuthority?.(this.custody);
+    this.handoffOwnershipIntervalMs = Math.max(1, opts.handoffOwnershipIntervalMs ?? 15_000);
+    this.steeringReceiptDeadlineMs = opts.steeringReceiptDeadlineMs;
     this.terminalPreservationTestOverride = opts.terminalPreservationTestOverride;
     this.restoreIdentity = opts.restoreIdentity;
     this.independentRestore = opts.independentRestore !== false;
@@ -4808,7 +4959,8 @@ export class RunRunner {
       const scan = await this.scanRemediationRange(flight, flight.barePath!, flight.branch!, record.ownedTip, { explicitTip: true });
       if (scan.trusted && scan.findings.length) {
         this.noteTrustedFinding(flight, flight.barePath, flight.branch, "scan");
-        await this.persistRemediationRestrictions(flight, flight.barePath!, flight.branch!, scan.range.tipSha, scan.findings);
+        await this.persistRemediationRestrictions(flight, flight.barePath!, flight.branch!, scan.range.tipSha, scan.findings,
+          undefined, { callSite: "launch_scan" });
       }
       if (!scan.trusted || scan.findings.length) throw new Error("remediation continuation history unavailable");
       for (const floor of this.remediationRangeFloors(scan.range, scan.floorCandidates))
@@ -6713,6 +6865,7 @@ export class RunRunner {
     // pre-clone — is a requeue, so it stops being listed there too). Idempotent per run id.
     const registration = this.snapshotRegistry?.add(runId, claim.claim_generation ?? 0);
     flight.registrationToken = registration;
+    flight.registerNonce = this.client.registrationNonce();
     // Issue #3859: capture the registration epoch ONCE, synchronously after add(), and never re-read
     // it at send time (a later read could name a snapshot that already listed this run).
     if (this.snapshotRegistry) flight.registrationEpoch = this.snapshotRegistry.latestBuiltEpoch();
@@ -6866,6 +7019,22 @@ export class RunRunner {
       if (err instanceof CredentialSwitchSignal && flight.steering?.cancelCommittedUnderWithheldSwitch()) {
         err = new Error("run cancelled");
       }
+      // Issue #4158: while the retained same-gate handoff has not reached its applied running ACK, the gate belongs to the owner
+      // and the flight holds the guarded hold with no recovery, no clone and no provider. An owner pause (now, wall, disk), a
+      // disk or wall stop, a recovery-exhausted capture, a shutdown or a credential switch is then a CUSTODY STOP: no capture,
+      // no park or pause write, no finalize retirement, no switch write. A cancel and a claim fence keep their own arms (and
+      // precedence), and a definitive receipt failure or trusted-execution refusal keeps today's visible failed arm. A raw
+      // AbortError (the lifecycle's abort rethrown by a stop) is the same stop.
+      if (flight.handoffUnrecovered === true && !flight.steering.isCancelled() && flight.steering.claimFence() === undefined &&
+          !(err instanceof RetainedRecoveryStop) &&
+          (err instanceof PauseNowSignal || err instanceof DiskParkSignal || err instanceof DataVolumeFullError ||
+            err instanceof DataVolumeWaitShutdown || err instanceof TransientRecoveryError || err instanceof ServerWallParkedError ||
+            err instanceof CredentialSwitchSignal || flight.active?.shuttingDown === true || this.shuttingDownGlobal ||
+            (err instanceof Error && err.name === "AbortError"))) {
+        runLog.info("retained same-gate handoff: custody stop before recovery", {
+          run_id: runId, cause: err instanceof Error ? err.name : "error" });
+        err = new RetainedRecoveryStop({ cause: err });
+      }
       // Issue #3767: the worker-shutdown interruption (checkpoint, diagnostic, batcher close, no
       // terminal report) is a closure so the spend-limit park handler can run the very same sequence
       // when a shutdown races its park (see handleRecoveryExhausted `onShutdownExit`).
@@ -6986,6 +7155,7 @@ export class RunRunner {
                     undefined,
                     true,
                     cause.deadlineAt,
+                    true,
                   );
                 },
                 // issue #1783 (auditor M2): the flight rides along, so the shutdown sink first proves
@@ -9759,7 +9929,9 @@ export class RunRunner {
       // Older-api fallback (D7): an older api's park touches NO custody (fact 13), so the worker
       // must first release its own exact-generation hold and require POSITIVE proof of an
       // exact-generation release before it dares park.
-      if (!(await this.releasePreCloneHoldWithProof(flight, gen, runLog, FORGE_PARK_COPY))) return "fail";
+      const released = await this.releasePreCloneHoldWithProof(flight, gen, runLog, FORGE_PARK_COPY);
+      if (released === "custody_stop") return "stop";
+      if (released === "fail") return "fail";
       // With proof, send the UNTYPED recovery_wait report; the flight reportState closure it routes
       // through (reportForgeParkAndDispatch) stamps claim_generation unconditionally (PRD #1247 M5b).
       const body: StateRequest = { status: "recovery_wait" };
@@ -9781,7 +9953,7 @@ export class RunRunner {
    * so nothing else would ever release it: a park that leaves it open keeps the worker
    * custody-held forever (recycle skipped, DeleteWorker refused). NO release_evidence: the
    * worker's release endpoint allowlists only publication/forge_no_output, and an older api need
-   * not accept the field; the proof is the echo. A throw or a missing proof returns false, and the
+   * not accept the field; the proof is the echo. A throw or a missing proof returns "fail", and the
    * caller takes today's failed path (never a park that could leak the hold).
    */
   private async releasePreCloneHoldWithProof(
@@ -9789,18 +9961,30 @@ export class RunRunner {
     gen: number | undefined,
     runLog: Logger,
     copy: PreCloneParkCopy,
-  ): Promise<boolean> {
+  ): Promise<"released" | "fail" | "custody_stop"> {
     let rel;
     try {
       // issue #2213: deliberately NOT gated on the residue quarantine: a pre-clone park has no source
       // to lose, and holding this custody open would strand the worker custody-held forever.
       rel = await this.client.releaseRecoveryCustody(flight.runId, gen);
     } catch (relErr) {
+      // Issue #4158: the custody authority refused this release (the run's guarded hold is protected at a newer
+      // generation, or the generation is lower or unknown): nothing was sent, so the hold is kept and the flight takes a
+      // custody stop, never the failed path.
+      if (relErr instanceof CustodyFenceRefusal) {
+        runLog.info(`${copy.log}: custody fence refused the release; custody kept, no failed report`, { run_id: flight.runId });
+        flight.preserveRecoveryClone = true;
+        flight.preserveSession = true;
+        flight.retainedLocalCustody = true;
+        flight.keepGuardedInventoryOpen = true;
+        await flight.batcher.close().catch(() => undefined);
+        return "custody_stop";
+      }
       runLog.warn(`${copy.log}: exact release call failed; taking the failed path (no park)`, {
         run_id: flight.runId,
         error: errMessage(relErr),
       });
-      return false;
+      return "fail";
     }
     const proven =
       gen !== undefined &&
@@ -9816,9 +10000,9 @@ export class RunRunner {
         holds_released: rel.holds_released,
         retained: rel.retained,
       });
-      return false;
+      return "fail";
     }
-    return true;
+    return "released";
   }
 
   /** Recheck higher-priority interruptions throughout the terminal-failure policy. */
@@ -10312,8 +10496,10 @@ export class RunRunner {
       guarded,
       detail: err.message,
     });
-    if (!guarded && !(await this.releasePreCloneHoldWithProof(flight, claim.claim_generation, runLog, DATA_VOLUME_PARK_COPY))) {
-      return "fail";
+    if (!guarded) {
+      const released = await this.releasePreCloneHoldWithProof(flight, claim.claim_generation, runLog, DATA_VOLUME_PARK_COPY);
+      if (released === "custody_stop") return "stop";
+      if (released === "fail") return "fail";
     }
     const body: StateRequest = typed
       ? { status: "recovery_wait", recovery_cause: "data_volume_full", claim_generation: claim.claim_generation }
@@ -10837,6 +11023,8 @@ export class RunRunner {
     flight.secretRemediation = {
       attempts: sr.attempts,
       known: sr.known.map(finding),
+      // Issue #4918: a restored finding has no scan tip or relation, so it explains its hold only as unavailable proof.
+      knownEvidence: { from: "record" },
       flaggedCommits: [...sr.flagged_commits],
       flaggedFindings: sr.flagged_findings.map(finding),
       blocked: sr.blocked.map(finding),
@@ -12998,7 +13186,7 @@ export class RunRunner {
         // A deadline/cancel abort stays permanent: an aborted fetch classifies transient but is not an outage.
         if (boundarySignal?.aborted) throw error;
         if (error instanceof RunEnvBlockedError) {
-          await this.persistRunEnvHit(flight, finalizeBarePath, result.branch, error);
+          await this.persistRunEnvHit(flight, finalizeBarePath, result.branch, error, { callSite: "finalize_push" });
           await reportRemediationBlocked(undefined, false, true, false, error.findings);
           throw new PushSecretBlockedSignal();
         }
@@ -14601,6 +14789,7 @@ export class RunRunner {
         onCancel: () => { this.observeCancellation(flight); },
         claimGeneration,
         now: this.steeringNow,
+        ...(this.steeringReceiptDeadlineMs === undefined ? {} : { receiptDeadlineMs: this.steeringReceiptDeadlineMs }),
       },
     );
     // Issue #4201: an applied in-place switch makes steering replace its (spent) cancel controller;
@@ -14807,7 +14996,13 @@ export class RunRunner {
           throw new RetainedRecoveryStop();
         if (steering.claimFence() !== undefined) throw new StaleClaimError();
         body = redactFailureReason(redactText, body);
-        const memory = flight.workerMemory;
+        // Issue #4158: the retained same-gate handoff's two flagged reports (S2 running, S3 awaiting_approval) are
+        // single sends the client checks against a frozen allowlist. They consume no registration epoch, build no
+        // checkpoint publication, never touch the pre-send snapshot phase or the memory hold, and take their phase
+        // changes only from an applied ACK below. Every other check of this choke point still applies to them.
+        const handoffReport = !checked && (body.require_no_switch_pending !== undefined || body.require_claimed_source !== undefined);
+        const handoffSessionId = handoffReport && body.require_claimed_source !== undefined ? body.session_id : undefined;
+        const memory = handoffReport ? undefined : flight.workerMemory;
         const memorySequence = memory && body.status !== undefined ? ++memory.stateSequence : undefined;
         const reportOrdinal = body.status !== undefined ? (flight.stateReportOrdinal = (flight.stateReportOrdinal ?? 0) + 1) : undefined;
         // Issue #3985: a clarification settlement keeps the awaiting_input hold until its ACK is
@@ -14887,7 +15082,7 @@ export class RunRunner {
         // status leaves the entry unchanged (removed by the terminal finally / requeue).
         if (flight.policyHold) return { applied: false };
         const phase = snapshotPhaseOf(body.status);
-        if (phase) this.snapshotRegistry?.setPhase(runId, phase);
+        if (phase && !handoffReport) this.snapshotRegistry?.setPhase(runId, phase);
         // PRD #1247 M5b: stamp the claim-lane generation on EVERY mutating report. This is the
         // single choke point every one of the ~71 report sites goes through (incl. the terminal
         // `failed` report), so the server's per-query fence engages uniformly. Additive/optional:
@@ -14904,20 +15099,22 @@ export class RunRunner {
         // phaseClone one, before any retained refusal). It is consumed here, before the send, so a
         // later iteration/progress `running` report never repeats it and a failed send is not replayed.
         let witnessEpoch: number | undefined;
-        if (!checked && body.status === "running" && flight.registrationEpoch !== undefined) {
+        if (!checked && !handoffReport && body.status === "running" && flight.registrationEpoch !== undefined) {
           witnessEpoch = flight.registrationEpoch;
           flight.registrationEpoch = undefined;
         }
         // Issue #4257: EVERY running report carries the diagnostic built from the CURRENT flight
         // state here, at send time (after the barriers above, inside the serialized chain slot for
         // chained reports), so a retried or reordered report never replays a stale fact.
-        const publication = !checked && body.status === "running" && body !== flight.iterationCancellationReport
+        const publication = !checked && !handoffReport && body.status === "running" && body !== flight.iterationCancellationReport
           ? this.buildCheckpointPublication(flight) : undefined;
         const transport = () => checked === "semantic"
           ? this.client.reportSemanticPlanGateState(runId, stamped, signal)
           : checked ? this.client.reportPlanCrossCheckGateState(runId, stamped, signal)
           : body === flight.iterationCancellationReport
             ? this.client.reportState(runId, stamped, signal, { iterationCancellation: true })
+            : handoffReport
+              ? this.client.reportState(runId, stamped, signal, handoffSessionId === undefined ? undefined : { retainedHandoffSessionId: handoffSessionId })
             : this.client.reportState(runId, stamped, signal, witnessEpoch === undefined && publication === undefined ? undefined : {
               ...(witnessEpoch === undefined ? {} : { registrationEpoch: witnessEpoch }),
               ...(publication === undefined ? {} : { checkpointPublication: publication.input }),
@@ -14974,6 +15171,38 @@ export class RunRunner {
           throw await this.freshPreReceiptRefused(flight, isFreshPreSeedAck(ack) ? "fresh_resume_pre_seed" : "report_not_applied");
         }
         if (ack.status === "cancelled") this.observeCancellation(flight);
+        // Issue #4158: the handoff's phase changes ride the applied ACK alone. awaiting_approval only at the gate
+        // revision the claim re-presented, with the flight's newest ordinal; running only for an applied running ACK.
+        if (handoffReport && ack.applied === true) {
+          const hm = flight.workerMemory;
+          // The registry entry is written only while this flight's registration still owns the run: a replacement entry (a newer
+          // token, or a re-registered worker's nonce) is never moved by this flight's late ACK.
+          const ownsEntry = (): boolean => flight.registrationToken !== undefined &&
+            this.snapshotRegistry?.currentRegistrationToken(runId) === flight.registrationToken &&
+            (flight.registerNonce === undefined || this.client.registrationNonce() === flight.registerNonce);
+          if (body.status === "awaiting_approval" && ack.status === "awaiting_approval" &&
+              ack.gateRevision !== undefined && ack.gateRevision === flight.handoffGateResume?.revision &&
+              flight.stateReportOrdinal === reportOrdinal) {
+            if (ownsEntry()) this.snapshotRegistry?.setPhase(runId, "awaiting_approval");
+            if (hm) {
+              hm.running = false;
+              hm.resumeReady = false;
+              hm.epochReady = false;
+              hm.revisionContext = undefined;
+              if (hm.context) hm.phaseToken = this.memoryRuntime!.commands.holdPhase(hm.context);
+            }
+          } else if (body.status === "running" && ack.status === "running") {
+            if (flight.stateReportOrdinal === reportOrdinal && ownsEntry()) this.snapshotRegistry?.setPhase(runId, "running");
+            if (hm) {
+              hm.running = true;
+              if (hm.phaseToken && this.memoryRuntime!.commands.releasePhase(hm.phaseToken)) hm.phaseToken = undefined;
+            }
+          }
+        }
+        // Issue #4158: ordinary running ACKs can lift custody. The handoff checks and lifts
+        // its exact admission entry itself before it enters recovery.
+        if (!checked && body.status === "running" && body.require_no_switch_pending !== true &&
+            ack.applied === true && ack.status === "running") this.liftCustodyOnRunningAck(flight);
         // Issue #4201: the ledger is cleaned up only at a terminal state (and keeps any entry still
         // sending or ambiguous for this generation); never while a switch could still be applying.
         if (this.credentialSwitchLedger && (body.status === "completed" || body.status === "failed") &&
@@ -15720,6 +15949,7 @@ export class RunRunner {
     // stop signal rather than clone-and-run on it.
     const runningAck = await reportState({ status: "running" });
     flight.runningAckStatus = runningAck.status;
+    flight.runningAckApplied = runningAck.applied === true;
     if (!runningAck.applied && runningAck.status !== undefined && TERMINAL_RUN_STATUSES.has(runningAck.status)) {
       runLog.info("first running report refused with a terminal status; stopping the phase clone", {
         run_id: runId,
@@ -15936,6 +16166,8 @@ export class RunRunner {
       await this.memoryReceiptHandoff(claim, flight, retainedJournal, receiptBare);
     }
     if (retainedJournal) {
+      // Issue #4158: an unchanged retained plan gate is handed back before any recovery or provider work.
+      await this.retainedSameGateHandoff(claim, flight);
       await this.recoverRetainedClaim(claim, flight, coordinates.key, retainedJournal);
       return;
     }
@@ -17263,9 +17495,11 @@ export class RunRunner {
           this.checkpointIntervalMs > 0 &&
           this.now() - flight.lastPublish >= this.checkpointIntervalMs;
         // Keep a closed time gate's own outcome; judge the post-bridge candidate before any overlay.
+        const remediationHoldSink: RemediationHoldSink = {};
         const remediationHold =
           hasNewWork && (opts.reap || timeGateOpen || flight.pendingPublish) &&
-          await withCheckpointPostImportGit(() => this.checkpointRemediationHold(flight, barePath, postBridgeTip, opts.reap));
+          await withCheckpointPostImportGit(() => this.checkpointRemediationHold(flight, barePath, postBridgeTip, opts.reap,
+            undefined, undefined, undefined, remediationHoldSink));
         checkpointSteps?.enter("checkpoint_overlay");
         // Resolve the GitHub overlay context after the candidate is in the
         // worker bare. Even a slow local default-branch lookup now runs under
@@ -17290,11 +17524,7 @@ export class RunRunner {
         if (remediationHold) {
           this.noteCheckpointWithheld(flight, true);
           bodyOutcome = "secret_remediation_pending";
-          this.reportPublishOutcome(
-            flight,
-            "secret:remediation",
-            "checkpoint publish skipped: secret_remediation_pending",
-          );
+          this.reportRemediationHold(flight, remediationHoldSink.hold ?? {}, false);
         } else if (hasNewWork && (opts.reap || timeGateOpen || flight.pendingPublish)) {
           // issue #1597 M2: an overlay-less publish (the mid-turn tick, the iteration boundary, and a
           // milestone whose overlay is undefined) is SCANNED first, over a range PINNED to SHAs, and
@@ -17764,6 +17994,8 @@ export class RunRunner {
         pendingCheckedApproval = undefined;
         pendingCheckedRevise = undefined;
       }
+      // Issue #4939: an error the approved-running confirmation mapping built is already the final typed outcome.
+      if (typeof error === "object" && error !== null && APPROVED_RUNNING_ERRORS.has(error)) throw error;
       if (isCheckedLifecycleControl(error)) throw error;
       steering.lifecycleSignal().throwIfAborted();
       const reason = errMessage(error).startsWith("plan cross-check:") ? errMessage(error) :
@@ -17873,7 +18105,7 @@ export class RunRunner {
           }
         };
         check();
-        const unsubscribe = steering.observeRevisionDispatchControl(() => {
+        const unsubscribe = steering.observeGateInputs(() => {
           try { check(); } catch (error) { control.abort(error); }
         });
         let permit!: () => boolean;
@@ -18674,6 +18906,19 @@ export class RunRunner {
           return retain();
         } finally { clearTimeout(timer); }
       },
+      // Issue #4939: the last check before an implementation provider turn is built. Acts only on a flight whose approve armed the
+      // implementation-admission latch. A switch pending for this claim is served first (the executor's turn catch handles the
+      // signal in place), then an unconfirmed `running` stops the flight. It never keys on a trip or on a refused approve.
+      admitImplementationTurn: () => {
+        if (flight.implementationAdmissionEverArmed !== true) return;
+        const pending = steering.pendingCredentialSwitchOp();
+        if (pending !== undefined && pending.generation === flight.claimGeneration) throw new CredentialSwitchSignal();
+        if (flight.implementationAdmission?.pending === true) {
+          const stop = new ApprovedRunningUnconfirmedStop("implementation_turn");
+          APPROVED_RUNNING_ERRORS.add(stop);
+          throw stop;
+        }
+      },
       attemptCredentialSwitch: async (opts) => {
         // Issue #3974: an owner cancel was committed while the switch was withheld. Do not enter the
         // switch (no capture, no credential_switch* report): throw the ordinary cancel error so the
@@ -18784,7 +19029,10 @@ export class RunRunner {
       // resumed claim acts on before offering any plan. Only for an UNAPPROVED persisted plan (the
       // same condition that guards the channel's first read): a server-approved plan re-gated here
       // (its tree or session was lost) has no pending gate verdict to act on first.
-      ...(claim.plan_approved !== true
+      // Issue #4158: an admitted retained same-gate handoff already read the replayed backlog and took the
+      // approve itself; it wires no resumed-event taker and hands the approve to the executor as a verdict.
+      ...(flight.handoffVerdict !== undefined ? { resumedGateVerdict: flight.handoffVerdict } : {}),
+      ...(claim.plan_approved !== true && flight.handoffVerdict === undefined
         ? { takeResumedGateEvent: async (signal?: AbortSignal) => {
           const verdict = await this.takeResumedGateEvent(runId, steering, batcher, runLog, signal);
           if (verdict?.kind === "revise") flight.initialPlanningEligible = false;
@@ -19137,7 +19385,7 @@ export class RunRunner {
         // replayed approve read after it would approve a plan no human saw. Resolves at once once
         // delivered (an SDK claim already awaited it in takeResumedGateEvent).
         if (claim.eval_trial && !effectiveAutoApprove) throw new EvalTrialError("needs_human: approval_blocked");
-        if (claim.plan_approved !== true && !!claim.plan_md?.trim() && !effectiveAutoApprove)
+        if (claim.plan_approved !== true && !!claim.plan_md?.trim() && !effectiveAutoApprove && flight.handoffVerdict === undefined)
           await this.awaitResumedDelivery(runId, steering, batcher, runLog, checkedHuman ? steering.lifecycleSignal() : cancel.signal);
         const semanticReports = new WeakMap<StateRequest, PlanCrossCheckStateRequest>();
         const reportSemanticState = (body: StateRequest): Promise<StateAck> => {
@@ -19221,6 +19469,10 @@ export class RunRunner {
             flight.ordinaryGateWait = { gate, wait };
             return gate;
           }, clear: (gate) => { if (flight.ordinaryGateWait?.gate === gate) flight.ordinaryGateWait = undefined; } } : undefined,
+          // Issue #4939: a human approve on a Claude cross-checked gate admits no implementation turn until a confirmed `running`.
+          // Sent here, never through this closure's `reportState` argument: the checked and semantic routes take other client paths.
+          !effectiveAutoApprove && (claim.plan_cross_check_gated || claim.plan_cross_check_required) && !isCodexBoundClaim(claim)
+            ? (proof) => this.confirmApprovedRunning(flight, "settle", proof) : undefined,
         ).catch((error) => {
           if (checkedHuman || checkedApproval) {
             if (error instanceof CredentialSwitchSignal) {
@@ -19436,6 +19688,12 @@ export class RunRunner {
         // PRD #2603: the turn-boundary snapshot also feeds the Now summary (the claim's frozen list
         // is only a fallback: it never replaces a list reportProgress already gave the controller).
         if (progress) nowSummary?.observeProgress(progress, claim.milestones ?? undefined, true);
+        // Issue #4939: an approve whose `running` confirmation was deferred (a switch was pending) is confirmed first, with the
+        // flagged report only (no iteration fields). It runs outside the try below on purpose: a refusal must end the flight,
+        // never be swallowed as an iteration report that could not be sent. A still-pending switch returns no budget and keeps the
+        // latch pending, so the executor's admission guard serves the switch in place before any turn.
+        if (flight.implementationAdmission?.pending === true &&
+            await enqueueRunningReport(() => this.confirmApprovedRunning(flight, "loop")) === "deferred") return undefined;
         try {
           // PRD #1064 M1: enqueue onto the per-run chain so any still-in-flight immediate
           // push (from the prior turn's scan loop) is sent BEFORE this turn-boundary report
@@ -19682,7 +19940,7 @@ export class RunRunner {
           }
           // The completion section uses the server row, retaining the original checked identity.
           batcher.emit({ kind: "status", agent: "worker", payload: {
-            text: record && !("result" in record) ? "Code cross-check advisory result" : "Code cross-check incomplete",
+            text: codeCrossCheckFeedLine(summary),
           } });
           return decision;
         },
@@ -19848,7 +20106,15 @@ export class RunRunner {
       parkForIteration: claim.config?.iteration_park_version === 1 &&
         ["issue", "mr_rework", "ci_fix", "task", "prompt", "self_improve"].some(kind => kind === claim.kind) &&
         !claim.interactive && !claim.review_target_run_id && !claim.isolated_fetch
-        ? at => this.enterIterationPark(flight, claim, runLog, at)
+        ? at => {
+          // Issue #4939: a park reports the iteration as running work; none is owed while the approved `running` is unproven.
+          if (flight.implementationAdmission?.pending) {
+            const stop = new ApprovedRunningUnconfirmedStop("iteration_park");
+            APPROVED_RUNNING_ERRORS.add(stop);
+            throw stop;
+          }
+          return this.enterIterationPark(flight, claim, runLog, at);
+        }
         : undefined,
       parkForWall: async () => {
         if (claim.eval_trial) throw new EvalTrialError("wall_exceeded");
@@ -20003,8 +20269,9 @@ export class RunRunner {
         // shares the gate path's recovery handling (transient read failure parks, definitive fails).
         // An owner policy continuation (preserve-only, owner Fresh, or fresh_from_saved_work) records its
         // guidance as a follow_up input, so the first provider turn must also wait for that first read.
-        if ((m4ResumeReviewedPlan && priorOwnerHistory.status === "complete" && priorOwnerHistory.entries.length > 0) ||
-            policyOwnerContinuation) {
+        if (flight.handoffVerdict === undefined &&
+            ((m4ResumeReviewedPlan && priorOwnerHistory.status === "complete" && priorOwnerHistory.entries.length > 0) ||
+            policyOwnerContinuation)) {
           await this.awaitResumedDelivery(runId, steering, batcher, runLog, cancel.signal);
         }
         // A prior quiescence/command receipt cannot settle newly admitted model work.
@@ -21494,7 +21761,7 @@ export class RunRunner {
     if (flight.remediationRestrictions) {
       try {
         await this.withRemediationCandidateAdmission(flight, barePath, branch,
-          admission => admission.admit(H, H, floors), signal, deadlineAt);
+          admission => admission.admit(H, H, floors), signal, deadlineAt, undefined, { callSite: "bridge_preflight" });
       } catch (error) {
         if (isCheckpointBoundaryFailure(error)) throw error;
         return { kind: "unknown" };
@@ -21583,14 +21850,14 @@ export class RunRunner {
         const update = flight.remediationRestrictions
           ? await this.withRemediationCandidateAdmission(flight, barePath, branch, async admission => {
             const source = admission.identity.workerSelectedSource;
-            if (!source) throw new SecretRemediationPendingError();
+            if (!source) throw new SecretRemediationPendingError({});
             const { producingSource: _producingSource, ...transformContext } = context;
             return this.git.updateRemediationTrackingRef(barePath, branch, bridge,
               { ...transformContext, checkpointStep: step }, source, H, { trusted: true, admit: async input => {
                 await admission.admit(input.sourceTip, input.candidateSha, floors);
                 return true;
               } });
-          }, signal, deadlineAt)
+          }, signal, deadlineAt, undefined, { callSite: "bridge_tracking" })
           : await this.git.updateTrackingRef(barePath, branch, bridge, { ...context, checkpointStep: step });
         if (update.kind === "not_updated") {
           this.preservationRefused(flight, update.reason);
@@ -22305,24 +22572,44 @@ export class RunRunner {
   }
 
   private async persistRemediationRestrictions(flight: RunFlight, barePath: string, branch: string,
-    tip: string, findings: readonly SecretFinding[], wait?: AuthorityWait): Promise<void> {
+    tip: string, findings: readonly SecretFinding[], wait?: AuthorityWait,
+    options?: RemediationPersistOptions): Promise<void> {
     const flaggedOIDs = this.latchRemediationFindings(flight, barePath, branch, findings);
     if (flaggedOIDs === undefined) return;
     const source = this.remediationSource(flight);
     await this.inFlightAuthority(flight, () => this.git.recordRemediationRestrictions(barePath, branch,
       { runId: source.runId, clonePath: source.clonePath!, attemptId: source.attemptId! },
       { trusted: true, tip, flaggedOIDs }), wait ?? this.authorityWait(flight));
+    this.logFlaggedCommitsPersisted(flight, flaggedOIDs, findings, options);
   }
 
   private async persistRemediationScan(flight: RunFlight, barePath: string, branch: string,
     tip: string, findings: readonly SecretFinding[], origin?: "checkpoint-pending" | "pre-exit",
-    wait?: AuthorityWait): Promise<void> {
+    wait?: AuthorityWait, options?: RemediationPersistOptions): Promise<void> {
     const flaggedOIDs = this.latchRemediationFindings(flight, barePath, branch, findings);
     if (flaggedOIDs === undefined) return;
     const source = this.remediationSource(flight);
     await this.inFlightAuthority(flight, () => this.git.recordRemediationScan(barePath, branch,
       { runId: source.runId, clonePath: source.clonePath!, attemptId: source.attemptId! },
       { trusted: true, tip, flaggedOIDs, ...(origin ? { origin } : {}) }), wait ?? this.authorityWait(flight));
+    this.logFlaggedCommitsPersisted(flight, flaggedOIDs, findings, options);
+  }
+
+  /**
+   * Issue #4918: the run log's one line per completed persistence of flagged commits, so an operator can see which
+   * detector, rule or variable, commit and attribution the worker wrote and from which caller. Written only after the
+   * git write returned without throwing and only when at least one flagged commit was persisted (an empty persist
+   * logs nothing). Run log only, never the feed; carries redacted validated fields, no path and no value. A logging
+   * failure never reaches the caller: the persisted record is already durable.
+   */
+  private logFlaggedCommitsPersisted(flight: RunFlight, flaggedOIDs: readonly string[],
+    findings: readonly SecretFinding[], options: RemediationPersistOptions | undefined): void {
+    if (options === undefined || flaggedOIDs.length === 0) return;
+    try {
+      flight.runLog.info("remediation flagged commits persisted", {
+        run_id: flight.runId, call_site: options.callSite, findings: persistLogEntries(findings, evidenceContextOf(flight)),
+      });
+    } catch { /* diagnostics only */ }
   }
 
   /**
@@ -22331,9 +22618,14 @@ export class RunRunner {
    * with gitleaks, fires the test seam, and returns:
    *   - `pinned`  — trusted and clean: publish exactly `range` (checkpointPack's pinned path);
    *   - `blocked` — a finding (`secret_found`) or an untrusted scan (`secret_scan_untrusted`): the
-   *                 caller must NOT publish. The feed gets one deduped line naming the class; the
-   *                 rule id / commit / path of each finding go to the run log only (the report is
-   *                 --redact'd, so the secret itself is never read);
+   *                 caller must NOT publish. This feed line is deduped and names only the outcome class;
+   *                 the rule id, commit (with its attribution qualifier, issue #4918) and path of each
+   *                 finding go to the run log only (the report is --redact'd, so the secret itself is
+   *                 never read). A hold under secret remediation has its own feed line,
+   *                 `checkpoint publish skipped: secret_remediation_pending (<reason class>...)`
+   *                 ({@link RunRunner.reportRemediationHold}): it names the reason class and, for a
+   *                 validated finding, the detector and the commit with its attribution qualifier,
+   *                 never a path;
    *   - `none`    — no tracking tip at all: nothing to scan, and checkpointPack will report
    *                 no_local_tip (silent) exactly as before.
    * A tracking tip whose floor does not resolve is `secret_scan_untrusted` — an unscanned range is
@@ -22405,7 +22697,8 @@ export class RunRunner {
           this.noteTrustedFinding(flight, barePath, branch, "scan");
           this.noteCheckpointWithheld(flight, false);
           await this.noteMidRunTrigger(flight, barePath, range.tipSha, scan.findings, scanScope);
-          await this.persistRemediationScan(flight, barePath, branch, range.tipSha, scan.findings, "checkpoint-pending");
+          await this.persistRemediationScan(flight, barePath, branch, range.tipSha, scan.findings, "checkpoint-pending",
+            undefined, { callSite: "checkpoint_scan" });
         }
         // D6(c) on this log surface too: a committed filename can itself be a secret. The path
         // scan runs in the same scope as the range scan, and fails closed (withholds) on abort.
@@ -22424,7 +22717,8 @@ export class RunRunner {
         return { kind: "blocked", outcome: "secret_found" };
       }
       if (!scan.trusted) return untrusted(scan.reason ?? "scan_untrusted");
-      await this.persistRemediationScan(flight, barePath, branch, range.tipSha, []);
+      await this.persistRemediationScan(flight, barePath, branch, range.tipSha, [], undefined, undefined,
+        { callSite: "checkpoint_scan" });
       await this.checkpointTestHooks?.afterCheckpointScan?.({ barePath, branch, range });
       return { kind: "pinned", range };
     } catch (e) {
@@ -22619,12 +22913,18 @@ export class RunRunner {
     state: NonNullable<RunFlight["secretRemediation"]>,
     barePath: string,
     tip: string,
+    /** Issue #4918: optional out-array, one relation per returned finding in the same order (diagnostics only). */
+    relations?: Array<"ancestor" | "unknown">,
   ): Promise<SecretFinding[]> {
     const out: SecretFinding[] = [];
     const commits = state.flaggedCommits ?? [];
     const kept = state.flaggedFindings ?? [];
     for (let i = 0; i < commits.length; i++) {
-      if ((await this.git.ancestry(barePath, commits[i]!, tip)) !== "divergent" && kept[i]) out.push(kept[i]!);
+      const relation = await this.git.ancestry(barePath, commits[i]!, tip);
+      if (relation !== "divergent" && kept[i]) {
+        out.push(kept[i]!);
+        relations?.push(relation);
+      }
     }
     return out;
   }
@@ -22732,9 +23032,11 @@ export class RunRunner {
       if (verdict === "unknown") return defer("floor_ancestry_unknown");
       if (verdict === "at_floor") return clear();
       if (state.attempts >= SECRET_REMEDIATION_MAX_ATTEMPTS) return clear();
-      await this.persistRemediationRestrictions(flight, barePath, branch, range.tipSha, findings, scopes.wait);
+      await this.persistRemediationRestrictions(flight, barePath, branch, range.tipSha, findings, scopes.wait,
+        { callSite: "midrun_gate" });
       if (stop.aborted) return defer("aborted");
-      await this.persistRemediationScan(flight, barePath, branch, range.tipSha, findings, "pre-exit", scopes.wait);
+      await this.persistRemediationScan(flight, barePath, branch, range.tipSha, findings, "pre-exit", scopes.wait,
+        { callSite: "midrun_gate" });
       if (stop.aborted) return defer("aborted");
       const withholdPaths = await this.withholdPathsFor(findings, scopes.pathScope);
       // No await separates this check from the attempt spend, the trigger clear and the emit below.
@@ -23275,34 +23577,46 @@ export class RunRunner {
       const { range, floorCandidates } = scanned;
       let findings = scanned.findings;
       let source: "scan" | "record" = "scan";
+      let relations: Array<"ancestor" | "unknown"> | undefined;
       if (findings.length === 0) {
         // A flagged commit still in the tip's ancestry is NOT cleared, even when a floor exclusion
         // (possibly a local-only bridge) hid it from this range: keep it known.
-        const still = await this.reachableFlaggedFindings(state, barePath, cloneTip);
+        const stillRelations: Array<"ancestor" | "unknown"> = [];
+        const still = await this.reachableFlaggedFindings(state, barePath, cloneTip, stillRelations);
         throwIfStopped();
         if (still.length === 0) {
-          await this.persistRemediationScan(flight, barePath, branch, range.tipSha, [], undefined, wait);
+          await this.persistRemediationScan(flight, barePath, branch, range.tipSha, [], undefined, wait,
+            { callSite: "preexit_gate" });
           throwIfStopped();
           state.known = undefined;
+          state.knownEvidence = undefined;
           state.cleanTip = range.tipSha;
           return { action: "proceed" };
         }
         findings = still;
         source = "record";
+        relations = stillRelations;
       }
+      // Issue #4918: where `known` came from, for the hold's reason class only (no guard reads it).
+      const knownEvidence: NonNullable<typeof state.knownEvidence> = source === "scan"
+        ? { from: "scan", tip: range.tipSha }
+        : { from: "record", tip: cloneTip, ...(relations ? { relations } : {}) };
       const required = this.latchRemediationFindings(flight, barePath, branch, findings);
       if (required !== undefined) {
         // Until the path scanner succeeds, every early return must withhold filenames.
         state.withholdPaths = true;
         state.known = findings;
+        state.knownEvidence = knownEvidence;
         state.everKnown = true;
       }
-      await this.persistRemediationRestrictions(flight, barePath, branch, range.tipSha, findings, wait);
+      await this.persistRemediationRestrictions(flight, barePath, branch, range.tipSha, findings, wait,
+        { callSite: "preexit_gate" });
       if (stopped()) stopHolding(findings, source);
       this.recordFlaggedCommits(state, findings, runLog);
       if (findings.length > 0) this.noteTrustedFinding(flight, barePath, branch, source);
       if (state.overflow) {
         state.known = findings;
+        state.knownEvidence = knownEvidence;
         state.blocked = findings;
         state.everKnown = true;
         return { action: "fail" };
@@ -23321,6 +23635,7 @@ export class RunRunner {
       if (stopped()) stopHolding(findings, source);
       const atFloor = floorVerdict !== "above";
       state.known = findings;
+      state.knownEvidence = knownEvidence;
       if (atFloor) {
         // Not remediable (already reachable from a durable floor): no rewrite turn. `known` stays
         // set, so every checkpoint publish is suppressed AND finalize (D5, every forge) fails
@@ -23336,7 +23651,8 @@ export class RunRunner {
         runLog.warn("pre-exit secret scan: remediation attempts exhausted; failing", { run_id: runId });
         return { action: "fail" };
       }
-      await this.persistRemediationScan(flight, barePath, branch, range.tipSha, findings, "pre-exit", wait);
+      await this.persistRemediationScan(flight, barePath, branch, range.tipSha, findings, "pre-exit", wait,
+        { callSite: "preexit_gate" });
       if (stopped()) stopHolding(findings, source);
       state.attempts++;
       // An ancestor-verified floor: the checkpoint floor when it is one of the range's scan floors,
@@ -23755,6 +24071,9 @@ export class RunRunner {
    * B callbacks consume the supplied facts, never a public journal reader. Each distinct
    * tip is scanned once per callback; a failure stops the attempt and all sibling scans.
    * Findings latch synchronously and are persisted only after the action releases B.
+   * Issue #4918: every throw writes the caller's `sink` with the hold it classified BEFORE it throws (a typed
+   * error carries the same hold), so a failing persistence in the `finally` below, which replaces the
+   * error, cannot hide why the candidate was held. `options.callSite` labels the persistence log line.
    */
   private async withRemediationCandidateAdmission<T>(
     flight: RunFlight, barePath: string, branch: string,
@@ -23764,9 +24083,16 @@ export class RunRunner {
         facts?: CheckpointPublicationContext["restrictionFacts"]): Promise<void>;
     }) => Promise<T>,
     signal?: AbortSignal, deadlineAt?: number,
+    sink?: RemediationHoldSink, options?: RemediationPersistOptions,
   ): Promise<T> {
     const revision = flight.remediationDenialRevision ?? 0;
     const selected = this.remediationSource(flight);
+    const refuse = (hold: RemediationHold): SecretRemediationPendingError => {
+      if (sink) sink.hold = hold;
+      return new SecretRemediationPendingError(hold);
+    };
+    // A probe the operation signal or the deadline interrupted says nothing about the evidence.
+    const interrupted = (): boolean => signal?.aborted === true || (deadlineAt !== undefined && Date.now() >= deadlineAt);
     const checkIdentity = () => {
       // Preserve the caller's exact lifecycle refusal before a failed evidence
       // read can turn it into the generic remediation-pending hold.
@@ -23777,7 +24103,7 @@ export class RunRunner {
           (flight.remediationDenialRevision ?? 0) !== revision ||
           current.runId !== selected.runId || current.clonePath !== selected.clonePath ||
           current.attemptId !== selected.attemptId || flight.barePath !== barePath || flight.branch !== branch)
-        throw new SecretRemediationPendingError();
+        throw refuse({});
     };
     checkIdentity();
     // Bound the evidence reads below individually. The consumer retains its own
@@ -23786,7 +24112,7 @@ export class RunRunner {
       // This bounded query selects no source and conveys only negative knowledge.
       const preliminary = await this.bootstrapRemediationRestrictions(flight, barePath, branch, signal, deadlineAt);
       checkIdentity();
-      if (preliminary.kind === "unavailable") throw new SecretRemediationPendingError();
+      if (preliminary.kind === "unavailable") throw refuse({ reason: "proof_unavailable" });
       const needsAuthority = preliminary.enrolled || Boolean(flight.remediationRestrictions);
       const execute = async () => {
         let record: RemediationRecovery | undefined;
@@ -23796,7 +24122,7 @@ export class RunRunner {
           checkIdentity();
           // Enrolled predecessor capture has private custody only. Publication and
           // tracking transforms wait until verified successor handoff clears this phase.
-          if (record && flight.predecessorCapture) throw new SecretRemediationPendingError();
+          if (record && flight.predecessorCapture) throw refuse({});
           if (!state) return;
           const pending = state.pending;
           if (flight.secretRemediation?.overflow === true || !record || !facts || facts.blocked || !facts.enrolled ||
@@ -23809,7 +24135,7 @@ export class RunRunner {
                 pending.runId !== selected.runId || pending.clonePath !== selected.clonePath ||
                 pending.attemptId !== selected.attemptId || pending.barePath !== barePath ||
                 pending.branch !== branch || !pending.requiredOIDs.every(root => record!.flaggedOIDs.includes(root)))))
-            throw new SecretRemediationPendingError();
+            throw refuse({ reason: "proof_unavailable" });
         };
         await this.withRemediationLifecycle(signal, async () => {
           checkIdentity();
@@ -23817,11 +24143,11 @@ export class RunRunner {
             // Reconfirm under A before authenticating the selected source.
             const negative = await this.bootstrapRemediationRestrictions(flight, barePath, branch, signal, deadlineAt);
             checkIdentity();
-            if (negative.kind === "unavailable") throw new SecretRemediationPendingError();
+            if (negative.kind === "unavailable") throw refuse({ reason: "proof_unavailable" });
             if (negative.enrolled || flight.remediationRestrictions) {
               record = await this.restoreRemediationRestrictions(flight);
               checkIdentity();
-              if (!selected.clonePath || !selected.attemptId) throw new SecretRemediationPendingError();
+              if (!selected.clonePath || !selected.attemptId) throw refuse({});
               facts = await this.git.readRemediationRestrictionFacts(barePath, branch, flight.runId,
                 { runId: selected.runId, clonePath: selected.clonePath, attemptId: selected.attemptId });
             }
@@ -23840,9 +24166,9 @@ export class RunRunner {
             // A context is fresh under B. Its fingerprint includes the authenticated body,
             // independently confirmed for this selected run/path/attempt before the action.
             if (supplied && (supplied.blocked || supplied.enrolled !== Boolean(record) ||
-                (facts && supplied.fingerprint !== facts.fingerprint))) throw new SecretRemediationPendingError();
+                (facts && supplied.fingerprint !== facts.fingerprint))) throw refuse({ reason: "proof_unavailable" });
             if (!record) {
-              if (supplied?.enrolled || flight.remediationRestrictions) throw new SecretRemediationPendingError();
+              if (supplied?.enrolled || flight.remediationRestrictions) throw refuse({ reason: "proof_unavailable" });
               return;
             }
             const roots = [...new Set([...facts!.roots, ...(flight.secretRemediation?.flaggedCommits ?? [])])];
@@ -23860,16 +24186,30 @@ export class RunRunner {
                 // Issue #4257: the hold this throw becomes is gated on evidence, and
                 // recordFlaggedCommits is skipped here; a failing persist in the finally must not hide it.
                 this.noteTrustedFinding(flight, barePath, branch, "scan");
-                throw new SecretRemediationPendingError();
+                // Issue #4918: a finding on this call's source or candidate explains the hold; on any other
+                // tip it is a related tip's finding, shown on the feed only.
+                throw refuse({
+                  reason: scan.range.tipSha === source || scan.range.tipSha === candidate
+                    ? "finding_on_source" : "finding_on_related_tip",
+                  findings: scan.findings,
+                });
               }
               check();
-              if (!scan.trusted) throw new SecretRemediationPendingError();
+              if (!scan.trusted) throw refuse({ reason: "proof_unavailable" });
               for (const floor of new Set([tip, ...this.remediationRangeFloors(scan.range, scan.floorCandidates)])) {
                 for (const root of roots) {
                   check();
                   const relation = await this.git.ancestry(barePath, root, floor);
                   check();
-                  if (relation !== "divergent") throw new SecretRemediationPendingError();
+                  if (relation === "divergent") continue;
+                  if (relation === "ancestor") {
+                    const onThisCandidate = floor === source || floor === candidate;
+                    throw refuse(onThisCandidate
+                      ? { reason: "restricted_root_reachable", root }
+                      : { reason: "restricted_root_on_related_tip", root, probedTip: floor });
+                  }
+                  // An unknown probe the signal or the deadline interrupted says nothing about the evidence.
+                  throw refuse(interrupted() ? {} : { reason: "proof_unavailable" });
                 }
               }
             }
@@ -23878,7 +24218,8 @@ export class RunRunner {
         } finally {
           for (const finding of findings)
             await this.withRemediationLifecycle(signal, () =>
-              this.persistRemediationRestrictions(flight, barePath, branch, finding.tip, finding.findings), deadlineAt);
+              this.persistRemediationRestrictions(flight, barePath, branch, finding.tip, finding.findings,
+                undefined, options), deadlineAt);
         }
       };
       return needsAuthority
@@ -23916,7 +24257,9 @@ export class RunRunner {
         ? { findings: scan.findings.slice(0, 5).map((f) => renderSecretFinding(f, { redact: flight.redactText, withholdPaths: true })) }
         : { reason: scan.reason }),
     });
-    throw new ProviderKeyBlockedError();
+    // Issue #4918: a trusted scan that found the key explains the hold (exact-value findings carry no path or value);
+    // an untrusted or failed scan is an unavailable proof.
+    throw new ProviderKeyBlockedError(scan.trusted ? { reason: "finding_on_source", findings: scan.findings } : { reason: "proof_unavailable" });
   }
 
   /**
@@ -23935,7 +24278,7 @@ export class RunRunner {
   ): Promise<RunEnvScanVerdict> {
     if (flight.scanOverBudget) {
       flight.runLog.warn("run variable scan withheld an upload", { run_id: flight.runId, what, reason: RUN_ENV_FORMS_OVER_BUDGET });
-      throw new SecretRemediationPendingError();
+      throw new SecretRemediationPendingError({ reason: "proof_unavailable" });
     }
     const needles = needlesOf(flight);
     const range = { tip, excludes, ...(excludeRemoteTracking ? { excludeRemoteTracking: true } : {}) };
@@ -23950,21 +24293,23 @@ export class RunRunner {
     if (verdict.kind === "clean") return verdict;
     if (verdict.kind === "withhold") {
       flight.runLog.warn("run variable scan withheld an upload", { run_id: flight.runId, what, reason: verdict.reason });
-      throw new SecretRemediationPendingError();
+      throw new SecretRemediationPendingError({ reason: "proof_unavailable" });
     }
     this.recordFlaggedCommits((flight.secretRemediation ??= { attempts: 0 }), verdict.findings, flight.runLog);
     if (barePath === flight.barePath && flight.branch) this.noteTrustedFinding(flight, barePath, flight.branch, "scan");
     flight.runLog.warn("run variable scan blocked an upload", {
       run_id: flight.runId, what, variables: hitVariableNames(verdict.findings).slice(0, 10),
     });
-    throw new RunEnvBlockedError(verdict.findings, tip);
+    throw new RunEnvBlockedError(verdict.findings, tip, { reason: "finding_on_source", findings: verdict.findings });
   }
 
   /** Persists a run-variable hit into the remediation record, outside any bare lock. Best effort: the in-memory
    *  latch of {@link requireNoRunEnv} already holds every later publish, and a failure here only logs. */
-  private async persistRunEnvHit(flight: RunFlight, barePath: string, branch: string, hit: RunEnvBlockedError): Promise<void> {
+  private async persistRunEnvHit(flight: RunFlight, barePath: string, branch: string, hit: RunEnvBlockedError,
+    options?: RemediationPersistOptions): Promise<void> {
     try {
-      await this.persistRemediationScan(flight, barePath, branch, hit.tip, hit.findings, "checkpoint-pending");
+      await this.persistRemediationScan(flight, barePath, branch, hit.tip, hit.findings, "checkpoint-pending",
+        undefined, options);
     } catch (e) {
       if (isCheckpointBoundaryFailure(e)) throw e;
       flight.runLog.warn("could not persist a run variable finding", { run_id: flight.runId, error: errMessage(e) });
@@ -23989,7 +24334,8 @@ export class RunRunner {
       this.git.withRecoveryOperation(signal ?? this.shutdownSignal.signal, deadlineAt ?? Infinity, () =>
       this.git.pushBranch(barePath, branch, pat, repoUrl, username, publication,
         async (candidate, context: PushPublicationContext) => {
-          if (!context.restrictionFacts || context.originalFloor.kind === "unverified") throw new SecretRemediationPendingError();
+          if (!context.restrictionFacts || context.originalFloor.kind === "unverified")
+            throw new SecretRemediationPendingError({ reason: "proof_unavailable" });
           await admission.admit(context.originalHead, candidate,
             [context.originalFloor, context.remoteFloor].flatMap(floor => floor.kind === "pinned" ? [floor.oid] : []),
             context.restrictionFacts);
@@ -24000,7 +24346,8 @@ export class RunRunner {
           await this.requireNoRunEnv(flight, barePath, candidate,
             [context.originalFloor, context.remoteFloor].flatMap(floor => floor.kind === "pinned" ? [floor.oid] : []),
             "branch push", true);
-        }, admission.identity, this.publicationAuthHoldEligible(flight))), signal, deadlineAt);
+        }, admission.identity, this.publicationAuthHoldEligible(flight))), signal, deadlineAt,
+      undefined, { callSite: "finalize_push" });
   }
 
   /** Issue #4838: whether a forge authentication rejection may become the publication forge-auth owner hold: the
@@ -24009,6 +24356,12 @@ export class RunRunner {
     return flight.publicationRecord !== undefined && this.client.canHoldPublicationForgeAuth(flight.claimGeneration);
   }
 
+  /**
+   * Whether a checkpoint candidate is held under secret remediation. Issue #4918: `out`, when given, receives the
+   * hold's diagnostic description (a closed reason class plus the evidence behind it) whenever this returns true;
+   * a caller that passes none, and a hold that cannot be explained, read as unclassified. The decision itself is
+   * made by {@link checkpointRemediationVerdict} alone.
+   */
   private async checkpointRemediationHold(
     flight: RunFlight,
     barePath: string,
@@ -24017,33 +24370,87 @@ export class RunRunner {
     sourceSha: string | null = candidate,
     signal?: AbortSignal,
     deadlineAt?: number,
+    out?: RemediationHoldSink,
   ): Promise<boolean> {
+    const verdict = await this.checkpointRemediationVerdict(flight, barePath, candidate, reap, sourceSha, signal, deadlineAt);
+    if (!verdict.held) return false;
+    if (out) out.hold = verdict.hold;
+    return true;
+  }
+
+  private async checkpointRemediationVerdict(
+    flight: RunFlight,
+    barePath: string,
+    candidate: string | null,
+    reap: boolean,
+    sourceSha: string | null,
+    signal: AbortSignal | undefined,
+    deadlineAt: number | undefined,
+  ): Promise<{ held: false } | { held: true; hold: RemediationHold }> {
+    const held = (hold: RemediationHold): { held: true; hold: RemediationHold } => ({ held: true, hold });
+    const unavailable = held({ reason: "proof_unavailable" });
     if (flight.remediationRestrictions) {
-      if (!candidate || !sourceSha || !flight.branch) return true;
+      if (!candidate || !sourceSha || !flight.branch) return unavailable;
+      const sink: RemediationHoldSink = {};
       try {
         await this.withRemediationCandidateAdmission(flight, barePath, flight.branch,
-          admission => admission.admit(sourceSha, candidate, []), signal, deadlineAt);
-        return false;
+          admission => admission.admit(sourceSha, candidate, []), signal, deadlineAt, sink, { callSite: "checkpoint_hold" });
+        return { held: false };
       } catch (error) {
         if (isCheckpointBoundaryFailure(error)) throw error;
-        return true;
+        return held(error instanceof SecretRemediationPendingError ? error.hold : (sink.hold ?? {}));
       }
     }
     const state = flight.secretRemediation;
-    if (!state) return false;
-    if ((state.known?.length ?? 0) > 0 || (state.blocked?.length ?? 0) > 0 || state.overflow === true) return true;
-    if (reap && state.everKnown === true && (sourceSha === null || sourceSha !== state.cleanTip)) return true;
-    if ((state.flaggedCommits?.length ?? 0) === 0) return false;
-    if (candidate === null) return true;
+    if (!state) return { held: false };
+    if ((state.known?.length ?? 0) > 0) return held(this.knownHoldReason(state, sourceSha, candidate));
+    if ((state.blocked?.length ?? 0) > 0 || state.overflow === true) return unavailable;
+    if (reap && state.everKnown === true && (sourceSha === null || sourceSha !== state.cleanTip)) return unavailable;
+    if ((state.flaggedCommits?.length ?? 0) === 0) return { held: false };
+    if (candidate === null) return unavailable;
+    // A probe the operation signal or the deadline interrupted says nothing about the evidence (the admission's rule).
+    const interrupted = (): boolean => signal?.aborted === true || (deadlineAt !== undefined && Date.now() >= deadlineAt);
     try {
-      for (const sha of state.flaggedCommits!) {
-        if (await this.git.ancestry(barePath, sha, candidate) !== "divergent") return true;
+      const commits = state.flaggedCommits!;
+      for (let i = 0; i < commits.length; i++) {
+        const relation = await this.git.ancestry(barePath, commits[i]!, candidate);
+        if (relation === "divergent") continue;
+        if (relation !== "ancestor") return interrupted() ? held({}) : unavailable;
+        // The retained finding explains why this root is restricted, but only when it is the finding of this very commit.
+        const earlier = state.flaggedFindings?.[i];
+        return held({
+          reason: "restricted_root_reachable", root: commits[i]!,
+          ...(earlier !== undefined && earlier.commit === commits[i] ? { findings: [earlier], earlier: true } : {}),
+        });
       }
     } catch (error) {
       if (isCheckpointBoundaryFailure(error)) throw error;
-      return true;
+      return unavailable;
     }
-    return false;
+    return { held: false };
+  }
+
+  /**
+   * Issue #4918: why the legacy flight-only policy holds a candidate because of its remembered `known` findings.
+   * The recorded provenance explains the hold only when it covers THIS hold's source or candidate: findings of a scan
+   * of that tip are findings on the source; retained flagged commits still reachable from that tip name a restricted
+   * root (one ancestor is enough, even beside unknown probes), and all-unknown probes are an unavailable proof. Any other tip,
+   * a missing provenance or a misaligned relation list is an unavailable proof. Diagnostics only: the hold itself
+   * is decided before this is called.
+   */
+  private knownHoldReason(state: NonNullable<RunFlight["secretRemediation"]>, sourceSha: string | null,
+    candidate: string | null): RemediationHold {
+    const known = state.known ?? [];
+    const evidence = state.knownEvidence;
+    if (evidence?.tip === undefined || (evidence.tip !== sourceSha && evidence.tip !== candidate))
+      return { reason: "proof_unavailable" };
+    if (evidence.from === "scan") return { reason: "finding_on_source", findings: known };
+    const relations = evidence.relations ?? [];
+    const at = relations.findIndex((relation, i) => relation === "ancestor" && known[i] !== undefined);
+    const finding = at < 0 ? undefined : known[at];
+    return finding === undefined
+      ? { reason: "proof_unavailable" }
+      : { reason: "restricted_root_reachable", root: finding.commit, findings: [finding], earlier: true };
   }
 
   /**
@@ -24176,8 +24583,10 @@ export class RunRunner {
     overlay?: CheckpointOverlayContext,
     signal?: AbortSignal,
   ): Promise<boolean> {
-    // issue #1597 M1: a thin wrapper — every existing caller only needs "did it land".
-    return (await this.publishCheckpointOutcome(flight, barePath, branch, overlay, signal)).published;
+    // issue #1597 M1: a thin wrapper — every existing caller only needs "did it land". Issue #4918: every caller is a
+    // park, pause, capture or credential-switch sink, whose remediation hold line is never held back by the routine cap.
+    return (await this.publishCheckpointOutcome(flight, barePath, branch, overlay, signal,
+      undefined, undefined, undefined, undefined, true)).published;
   }
 
   /**
@@ -24188,6 +24597,12 @@ export class RunRunner {
    * status; `error` never carries the thrown message onto the feed (runLog keeps it). A confirmed
    * publish after a previously-surfaced failure emits ONE recovery line and clears the dedupe set,
    * so a recurring failure is shown again.
+   * Issue #4918: `secret_remediation_pending` also names the hold's closed reason class and at most one validated
+   * finding record on the feed (`(finding_on_source: Gitleaks rule <id>, commit <12 hex>[, qualifier])`, a detector,
+   * rule id or declared variable NAME, a commit and a fixed qualifier; never a path, a message or a value). A routine
+   * publish (tick, milestone, iteration) shows at most 16 distinct hold keys between confirmed publishes, then one
+   * notice; a sink (`diagnosticSink`: park, pause, capture, credential switch, shutdown) is deduped by its exact key
+   * only. A hold whose typed error was replaced by a later failure still gets its own line, once per key.
    */
   private async publishCheckpointOutcome(
     flight: RunFlight,
@@ -24200,6 +24615,7 @@ export class RunRunner {
     onStep?: (step: BoundaryStep) => void,
     reap = true,
     deadlineAt?: number,
+    diagnosticSink = false,
   ): Promise<PublishOutcome> {
     if (flight.runKind === "task" && !flight.checkpointCoordinates)
       return { published: false, reason: "skipped", skipLabel: "unsupported" };
@@ -24219,6 +24635,8 @@ export class RunRunner {
     let producerExit: number | undefined;
     /** The owned timer of this logical publish's shared allowance (set before the first attempt). */
     let allowanceTimer: AbortSignal | undefined;
+    /** Issue #4918: the hold the admissions of THIS call classified, shared by the first pack and every retry. */
+    const holdSink: RemediationHoldSink = {};
     const observeProducer = () => {
       producerExit = undefined;
       void producer!.exited.then(code => { producerExit = code; });
@@ -24247,8 +24665,8 @@ export class RunRunner {
         return { published: false, reason: "skipped", skipLabel: "ci_config_guard" };
       }
       signal?.throwIfAborted();
-      if (await this.checkpointRemediationHold(flight, barePath, sourceSha, reap, sourceSha, signal, deadlineAt)) {
-        throw new SecretRemediationPendingError();
+      if (await this.checkpointRemediationHold(flight, barePath, sourceSha, reap, sourceSha, signal, deadlineAt, holdSink)) {
+        throw new SecretRemediationPendingError(holdSink.hold ?? {});
       }
       // Issue #4257: the episode that was active when THIS call's hold admitted the candidate; only
       // an accepted publication of this call may clear that same episode.
@@ -24264,14 +24682,14 @@ export class RunRunner {
         this.withRemediationCandidateAdmission(flight, barePath, branch, async admission => {
           guard = async (wantedSha, context) => {
             signal?.throwIfAborted();
-            if (!context?.restrictionFacts) throw new SecretRemediationPendingError();
+            if (!context?.restrictionFacts) throw new SecretRemediationPendingError({ reason: "proof_unavailable" });
             await admission.admit(context.sourceSha, wantedSha,
               [context.excludeSha, ...context.packExcludeShas,
                 ...(context.defaultBlobSha ? [context.defaultBlobSha] : [])], context.restrictionFacts);
             // The legacy flight-only policy remains for ordinary unenrolled publications.
             if (!flight.remediationRestrictions &&
-                await this.checkpointRemediationHold(flight, barePath, wantedSha, reap, sourceSha, signal, deadlineAt))
-              throw new SecretRemediationPendingError();
+                await this.checkpointRemediationHold(flight, barePath, wantedSha, reap, sourceSha, signal, deadlineAt, holdSink))
+              throw new SecretRemediationPendingError(holdSink.hold ?? {});
             // Exact-key scan of exactly what the producer will send (packExcludeShas is the exclude
             // list the pack uses, including the zero-range parent form), before any producer starts.
             await this.requireNoProviderKey(flight, barePath, wantedSha, context.packExcludeShas, "checkpoint publish");
@@ -24284,7 +24702,7 @@ export class RunRunner {
             admittedEvidenceSeq = flight.trustedFindingSeq ?? 0;
           };
           return start(admission.identity);
-        }, signal, deadlineAt);
+        }, signal, deadlineAt, holdSink, { callSite: "checkpoint_pack" });
       const packed = await produce(identity => this.git.checkpointPack(barePath, branch, overlay, pinned, onStep, sourceSha,
         (candidate, context) => guard(candidate, context),
         // issue #2733: chain a raw publish over a prior overlay tip so a lost-ack or confirmed
@@ -24310,7 +24728,7 @@ export class RunRunner {
       // published is not what was scanned, and nothing is sent.
       if ((needlesOf(flight).length > 0 || flight.scanOverBudget) && !scanCoversCandidate(scannedForVariables, { tip: packed.tipOid })) {
         flight.runLog.warn("run variable scan does not cover the candidate; withholding the upload", { run_id: flight.runId });
-        throw new SecretRemediationPendingError();
+        throw new SecretRemediationPendingError({ reason: "proof_unavailable" });
       }
       let res;
       // Only an explicit 5xx is retriable. Three requests share the caller's deadline AND one
@@ -24364,6 +24782,9 @@ export class RunRunner {
         this.triggerLiveSettle(flight, packed.tipOid, "checkpoint");
         // issue #1597 M1: a failure/skip line is on the feed, so say it recovered — once — and
         // clear the dedupe set so a recurring failure is surfaced again rather than swallowed.
+        // Issue #4918: the remediation hold lines' own bookkeeping restarts with every confirmed publish too.
+        flight.routineRemediationKeys?.clear();
+        flight.replacedRemediationKeys?.clear();
         if (retried || flight.reportedPublishOutcomes.size > 0) {
           flight.reportedPublishOutcomes.clear();
           flight.runLog.info("checkpoint publishing recovered", { run_id: flight.runId });
@@ -24391,10 +24812,19 @@ export class RunRunner {
       return { published: false, reason: "rejected", httpStatus: res.httpStatus };
     } catch (e) {
       if (isCheckpointBoundaryFailure(e)) throw e;
+      // Issue #4918: the allowance this method owns expired while the caller's own signal did not (see below).
+      const allowanceExpired = allowanceTimer?.aborted === true && !signal?.aborted;
+      // Issue #4918: a hold whose typed error a later failure REPLACED (a failing persistence in the admission's
+      // `finally`) still names its class: one extra line, never for the abort branch (runLog only, #1597 M1), through
+      // its own dedupe so it can neither read as a recovery nor change the outcome, the generic line or the attempted tip.
+      if (!(e instanceof SecretRemediationPendingError) && holdSink.hold !== undefined &&
+          (allowanceExpired || !(signal?.aborted || isAbortLikeError(e)))) {
+        this.reportReplacedRemediationHold(flight, holdSink.hold, diagnosticSink);
+      }
       if (e instanceof SecretRemediationPendingError) {
-        if (e instanceof RunEnvBlockedError) await this.persistRunEnvHit(flight, barePath, branch, e);
+        if (e instanceof RunEnvBlockedError) await this.persistRunEnvHit(flight, barePath, branch, e, { callSite: "checkpoint_pack" });
         this.noteCheckpointWithheld(flight, true);
-        this.reportPublishOutcome(flight, "secret:remediation", "checkpoint publish skipped: secret_remediation_pending");
+        this.reportRemediationHold(flight, e.hold?.reason !== undefined ? e.hold : (holdSink.hold ?? e.hold ?? {}), diagnosticSink);
         return { published: false, reason: "secret_remediation_pending" };
       }
       if (e instanceof PreservationRefusedError) return { published: false, reason: "preservation_refused" };
@@ -24413,7 +24843,6 @@ export class RunRunner {
       // The allowance this method owns expired while the caller's own signal did not: whatever shape
       // the rejection takes (fetch rejects with the timer's TimeoutError DOMException, which carries
       // no recognized code), it is a publish timeout, not an unknown fault or a caller abort.
-      const allowanceExpired = allowanceTimer?.aborted === true && !signal?.aborted;
       if (!allowanceExpired && (signal?.aborted || isAbortLikeError(e))) {
         flight.runLog.info("checkpoint publish aborted", {
           run_id: flight.runId,
@@ -24464,6 +24893,61 @@ export class RunRunner {
     if (flight.reportedPublishOutcomes.has(key)) return;
     flight.reportedPublishOutcomes.add(key);
     this.emitWorkerDiagnostic(flight, "status", text);
+  }
+
+  /**
+   * Issue #4918: the feed line and dedupe key of one remediation hold: `checkpoint publish skipped:
+   * secret_remediation_pending (<class>[: <detector>, commit <12 hex>[, <qualifier>]])`, built only from the closed
+   * set and validated fields of remediation-hold-evidence.ts (never a path, a message or a value). Any failure
+   * to compose it reads as an unclassified hold.
+   */
+  private remediationHoldFeed(flight: RunFlight, hold: RemediationHold): { text: string; key: string } {
+    try {
+      const ctx = evidenceContextOf(flight);
+      return { text: `checkpoint publish skipped: secret_remediation_pending ${holdFeedSuffix(hold, ctx)}`, key: holdDedupeKey(hold, ctx) };
+    } catch {
+      return { text: "checkpoint publish skipped: secret_remediation_pending (reason unavailable)", key: "secret:remediation:unclassified" };
+    }
+  }
+
+  /**
+   * Issue #4918: show a remediation hold on the feed. A SINK publish (park, pause, capture, credential switch,
+   * shutdown) is deduped by its exact key only. A ROUTINE publish shows at most REMEDIATION_FEED_ROUTINE_KEY_CAP
+   * distinct keys between confirmed publishes; the next distinct key shows ONE notice and every later one only the
+   * run log, so a hold that keeps changing shape cannot fill the feed. Never throws into the publish path.
+   */
+  private reportRemediationHold(flight: RunFlight, hold: RemediationHold, diagnosticSink: boolean): void {
+    const { text, key } = this.remediationHoldFeed(flight, hold);
+    if (diagnosticSink || flight.reportedPublishOutcomes.has(key)) {
+      this.reportPublishOutcome(flight, key, text);
+      return;
+    }
+    const keys = (flight.routineRemediationKeys ??= new Set<string>());
+    if (keys.size >= REMEDIATION_FEED_ROUTINE_KEY_CAP) {
+      // Over the cap: the run log keeps the line, the feed gets the one notice (the notice's own key dedupes it).
+      if (!flight.reportedPublishOutcomes.has("secret:remediation:cap"))
+        this.reportPublishOutcome(flight, "secret:remediation:cap", REMEDIATION_FEED_CAP_NOTICE);
+      flight.runLog.warn(text, { run_id: flight.runId, feed: "capped" });
+      return;
+    }
+    keys.add(key);
+    this.reportPublishOutcome(flight, key, text);
+  }
+
+  /**
+   * Issue #4918: the same hold line for a hold whose typed error was REPLACED by a later failure. Emitted straight to the
+   * feed (never through {@link reportPublishOutcome}: it is not a publish outcome, so it cannot arm the "publishing
+   * recovered" line), once per key until the next confirmed publish, and a routine publish stops at the same cap as
+   * {@link reportRemediationHold}. A failure to emit is swallowed: the caller's own handling of the error is unchanged.
+   */
+  private reportReplacedRemediationHold(flight: RunFlight, hold: RemediationHold, diagnosticSink: boolean): void {
+    try {
+      const { text, key } = this.remediationHoldFeed(flight, hold);
+      const keys = (flight.replacedRemediationKeys ??= new Set<string>());
+      if (keys.has(key) || (!diagnosticSink && keys.size >= REMEDIATION_FEED_ROUTINE_KEY_CAP)) return;
+      keys.add(key);
+      this.emitWorkerDiagnostic(flight, "status", text);
+    } catch { /* diagnostics only */ }
   }
 
   /** Diagnostic refusal cannot prevent the caller's existing lifecycle settlement. */
@@ -31730,7 +32214,9 @@ export class RunRunner {
 
   private async parkRetainedRecoveryExhausted(flight: RunFlight,
     cause: "retained_recovery_exhausted" | "retained_recovery_adoption_failed" = "retained_recovery_exhausted",
-    opts?: { capacityOnly?: boolean; detail?: RetainedAdoptionRefusal | "source_end_declined"; registerNonce?: string },
+    opts?: { capacityOnly?: boolean; detail?: RetainedAdoptionRefusal | "source_end_declined"; registerNonce?: string;
+      /** Issue #4918: display-only evidence beside an adoption-refusal `detail` (see adoptionEvidenceWire). */
+      evidence?: ParkEvidenceWire },
   ): Promise<boolean> {
     const deadline = Date.now() + this.codexBoundaryDeadlineMs;
     const timeout = new AbortController();
@@ -31750,6 +32236,10 @@ export class RunRunner {
     const detailed = opts?.detail !== undefined && cause === "retained_recovery_adoption_failed" &&
       Number.isSafeInteger(flight.claimGeneration) && flight.claimGeneration > 0 &&
       this.client.hasFeature(sourceDeclined ? "retained_source_end_hold_v1" : RETAINED_ADOPTION_DETAIL_FEATURE);
+    // Issue #4918: the evidence rides ONLY the detailed body below, never `body` itself, so every fallback body stays
+    // exactly what it was. It needs the same detail gate (a refusal detail, not the source-end one); the caller
+    // (`fail()` in the retained adoption loop) sends it only to an api that advertised its own feature.
+    const evidence = detailed && !sourceDeclined ? opts?.evidence : undefined;
     // One pass of the two-report loop. A 400 under `rejectToFallback` leaves the pass (the api may not
     // understand the marker) and reports whether any earlier report in the pass was left unresolved.
     const pass = async (reqBody: StateRequest, rejectToFallback: boolean, priorUncertain: boolean):
@@ -31813,7 +32303,7 @@ export class RunRunner {
       let uncertain = false;
       if (sourceDeclined && !detailed) throw new RetainedRecoveryStop();
       if (detailed) {
-        const outcome = await pass({ ...body, recovery_detail: opts!.detail }, !sourceDeclined, false);
+        const outcome = await pass({ ...body, recovery_detail: opts!.detail, ...evidence }, !sourceDeclined, false);
         if (outcome === "confirmed") return true;
         if (sourceDeclined) throw new RetainedRecoveryStop();
         if (typeof outcome === "object") uncertain = outcome.uncertain;
@@ -33010,6 +33500,467 @@ export class RunRunner {
     return stop;
   }
 
+  // --- Issue #4158: the retained same-gate handoff ------------------------------------------------------------------
+
+  private liftCustodyOnRunningAck(flight: RunFlight): boolean {
+    return this.custody.liftOnRunningAck({
+      runId: flight.runId, generation: flight.claimGeneration, registrationToken: flight.registrationToken,
+      registerNonce: flight.registerNonce,
+      currentRegistryToken: this.snapshotRegistry?.currentRegistrationToken(flight.runId),
+      currentNonce: this.client.registrationNonce(),
+    });
+  }
+
+  /**
+   * Issue #4939. After a human approve on a Claude cross-checked gate no implementation provider turn starts until the worker
+   * holds a confirmed `running`: an applied ACK, for exactly this claim, that echoes the gate the human was shown and proves no
+   * credential switch is pending at admission. `settle` arms the latch (the approve was taken) and sends the flagged report once
+   * the approve's APPLIED receipt has settled; the loop top sends it when a switch deferred it. Returns "deferred" only when a
+   * switch is pending before anything was sent (the latch stays pending); every other outcome is a confirmation or a thrown,
+   * typed stop. A credential switch is never rethrown from here: the executor's admission guard serves it in place.
+   */
+  private async confirmApprovedRunning(flight: RunFlight, mode: "settle" | "loop", presented?: PresentedGateProof): Promise<"confirmed" | "deferred"> {
+    const { runId, steering, runLog } = flight;
+    if (mode === "settle") {
+      flight.implementationAdmission = {
+        pending: true,
+        presentedProof: presented ?? { reconciliation: undefined, gateRevision: undefined, presentationId: undefined },
+      };
+      flight.implementationAdmissionEverArmed = true;
+    }
+    const admission = flight.implementationAdmission;
+    if (admission?.pending !== true) return "confirmed";
+    // The approve's APPLIED receipt must be durable before `running` goes out (the api's running rule reads the applied approve).
+    try {
+      await steering.awaitReceiptSettlement(steering.lifecycleSignal());
+    } catch (error) {
+      if (this.approvedRunningSwitchDeferral(flight, error)) return "deferred";
+      // Today's arm for a definitive or uncertain receipt failure is the report that waits on it; both modes keep that arm.
+      throw error;
+    }
+    if (steering.approveRefusedBySwitchPending()) return "deferred";
+    const lifecycle = steering.lifecycleSignal();
+    if (lifecycle.aborted && lifecycle.reason instanceof CredentialSwitchSignal) return "deferred";
+    let ack: StateAck;
+    try {
+      ack = await flight.reportState({ status: "running", require_no_switch_pending: true }, lifecycle);
+    } catch (error) {
+      throw this.approvedRunningStop(flight, error);
+    }
+    if (!this.approvedRunningProven(flight, admission.presentedProof, ack))
+      throw this.approvedRunningStop(flight, new Error("the running acknowledgement does not prove the presented gate"));
+    admission.pending = false;
+    flight.runningAckStatus = "running";
+    this.liftCustodyOnRunningAck(flight);
+    runLog.info("approved running confirmed; implementation admitted", { run_id: runId, mode });
+    return "confirmed";
+  }
+
+  /** Whether a failed receipt wait was only a credential switch refusing or interrupting the approve's APPLIED. */
+  private approvedRunningSwitchDeferral(flight: RunFlight, error: unknown): boolean {
+    if (error instanceof CredentialSwitchSignal) return true;
+    if (error instanceof Error && error.name === "ReceiptWaitInterrupted" &&
+        (error as { interruption?: unknown }).interruption instanceof CredentialSwitchSignal) return true;
+    return flight.steering.approveRefusedBySwitchPending();
+  }
+
+  /** The exact proof: an applied `running` for this claim that echoes the gate this presentation was acknowledged with. */
+  private approvedRunningProven(flight: RunFlight, presented: PresentedGateProof, ack: StateAck): boolean {
+    const running = ack.reconciliation;
+    const shown = presented.reconciliation;
+    if (ack.applied !== true || ack.status !== "running" || ack.runId !== flight.runId || running === undefined || shown === undefined) return false;
+    if (running.planCrossCheckSettled !== true || running.claimGeneration !== flight.claimGeneration) return false;
+    if (presented.presentationId === undefined || presented.gateRevision === undefined) return false;
+    if (running.gatePresentationId !== presented.presentationId || shown.gatePresentationId !== presented.presentationId) return false;
+    if (running.gateRevision !== presented.gateRevision || shown.gateRevision !== presented.gateRevision) return false;
+    return running.gatePayloadDigest !== undefined && running.gatePayloadDigest === shown.gatePayloadDigest &&
+      running.currentPlanSHA256 === shown.currentPlanSHA256;
+  }
+
+  /**
+   * Issue #4939: the one answer mapping for an approved `running` that did not confirm. Local controls win (cancel, a claim
+   * fence, shutdown, a pause or a stale claim keep their existing arms); then the api's own ACK, read only when it names this
+   * run; everything else (a switch_pending 409, an untyped 409, a 400, a 404, an exhausted transport, an unreadable or
+   * unproven ACK) is the retained-recovery stop. The returned error is marked, so a checked gate passes it through unchanged.
+   */
+  private approvedRunningStop(flight: RunFlight, error: unknown): Error {
+    const { runId, steering, runLog } = flight;
+    const marked = <T extends Error>(stop: T): T => { APPROVED_RUNNING_ERRORS.add(stop); return stop; };
+    try { this.retainedTerminalGuard(flight); } catch (stop) { return marked(stop as Error); }
+    const lifecycle = steering.lifecycleSignal();
+    if (lifecycle.aborted && (lifecycle.reason instanceof PauseNowSignal || lifecycle.reason instanceof StaleClaimError))
+      return marked(lifecycle.reason as Error);
+    if (error instanceof StaleClaimError || error instanceof ServerWallParkedError || error instanceof PauseNowSignal ||
+        error instanceof DiskParkSignal || error instanceof RetainedRecoveryStop || error instanceof OrdinaryOwnerPaused) return marked(error);
+    let why = errMessage(error);
+    if (error instanceof RetainedHandoffSendError && error.ack !== undefined) {
+      const ack = error.ack;
+      if (ack.runId === runId && typeof ack.status === "string") {
+        why = `${ack.status}${ack.reason !== undefined ? ` (${ack.reason})` : ""}`;
+        if (ack.staleClaim) {
+          if (ack.status === "paused" && ack.holdReason === "budget_exhausted") return marked(new ServerWallParkedError());
+          this.retireWorkerMemory(flight);
+          if (flight.workerMemory) flight.workerMemory.ended = true;
+          return marked(new StaleClaimError());
+        }
+        if (ack.status === "cancelled") {
+          this.observeCancellation(flight);
+          return marked(new RetainedRecoveryCancelled());
+        }
+        if (ack.status === "paused") {
+          if (ack.holdReason === "budget_exhausted") return marked(new ServerWallParkedError());
+          if (!ack.holdReason) return marked(new OrdinaryOwnerPaused());
+        }
+        if (ack.status === "completed" || ack.status === "failed")
+          return marked(new RunningAckTerminalError(ack.status, "approved running confirmation"));
+      }
+    }
+    runLog.info("approved running unconfirmed; stopping before any implementation turn", { run_id: runId, reason: why });
+    return marked(new ApprovedRunningUnconfirmedStop(why, { cause: error }));
+  }
+
+  /**
+   * Issue #4158. A claim resuming an UNCHANGED retained plan gate (the server proved it retainable: the claim carries
+   * `resume_gate_retainable === true`) is handed the gate back without provider work: the worker re-presents the
+   * persisted gate once (S3), waits for a durable approval on this very worker, reports `running` only after it (S2)
+   * and then runs the ordinary retained recovery. Everything is local to this flight until that applied running ACK.
+   *
+   * Admission is exact (see {@link admitRetainedHandoff}); any doubt returns here with nothing changed and the claim
+   * takes today's path. After admission every refusal, divergence or unknown answer is a CUSTODY STOP: the flight
+   * throws {@link RetainedRecoveryStop}, which executeClaim ends with the clone, HOME, guarded inventory and the
+   * (still installed) custody entry kept and no failed report, exactly like any other retained-recovery stop. No
+   * custom stop path exists. The cancel, claim-fence and shutdown arms keep precedence through
+   * retainedLifecycleGuard; a definitive receipt failure or trusted-execution refusal keeps today's visible failed
+   * arm (reportGenericFailure keeps custody on a flight with retainedLocalCustody).
+   */
+  private async retainedSameGateHandoff(claim: ClaimResponse, flight: RunFlight): Promise<void> {
+    const admitted = await this.admitRetainedHandoff(claim, flight);
+    if (admitted === undefined) return;
+    const { runId, steering, batcher, runLog } = flight;
+    const { revision, generation } = admitted;
+    const hold = flight.prologueSwitchHold!;
+    const stop = (why: string): never => {
+      // Cancel, a claim fence and shutdown keep their own stops.
+      this.retainedLifecycleGuard(flight);
+      runLog.info("retained same-gate handoff: custody stop", { run_id: runId, reason: why });
+      throw new RetainedRecoveryStop();
+    };
+    const lifecycle = (): AbortSignal => this.retainedLifecycleSignal(flight);
+    // The identity admission verified is re-proven before every effect and after every await: the claim generation, the run's current
+    // registry token, the client's register nonce and the custody entry this admission installed must all still be the admitted ones.
+    const admittedToken = flight.registrationToken;
+    const admittedNonce = flight.registerNonce;
+    const custodyEntry = this.custody.entry(runId);
+    const intact = (): boolean => custodyEntry !== undefined && this.custody.isCurrent(custodyEntry) && flight.claimGeneration === generation &&
+      admittedToken !== undefined && this.snapshotRegistry?.currentRegistrationToken(runId) === admittedToken &&
+      admittedNonce !== undefined && this.client.registrationNonce() === admittedNonce;
+    const recheck = (why: string): void => { if (!intact()) stop(`${why}_identity_changed`); };
+    const readOwnership = async (): Promise<RunOwnershipResponse | undefined> => {
+      try {
+        return await this.getObservedRunOwnership(flight, lifecycle());
+      } catch (err) {
+        if (isRunOwnershipLost(err, runId)) throw err;
+        return undefined;
+      }
+    };
+    const requireOwnership = (own: RunOwnershipResponse | undefined, status: string, action: string): void => {
+      this.retainedLifecycleGuard(flight);
+      if (own === undefined || own.status !== status || own.claim_generation !== generation ||
+          own.claim_released !== false || own.gate_revision !== revision) stop(`${action}_ownership_diverged`);
+      recheck(`${action}_read`);
+    };
+    try {
+      // 1. Barrier: the replayed backlog must be read before anything is offered.
+      // A switch latched by the prologue hold never marks the first read delivered (the pending stamp drains no rows), so the
+      // barrier itself must end on the latch, not wait for a delivery that cannot come.
+      // awaitInitialDelivery deliberately ignores a PauseNowSignal abort and an AbortSignal.any fires only once, so a disk or owner
+      // pause would leave this wait deaf to a later latch or shutdown. The barrier therefore owns its end signal: it ends on the
+      // latch, on any abort of the lifecycle, the shared cancel, the terminal lifecycle or the worker shutdown, and substitutes
+      // a plain stop for a pause reason (pre-recovery pause, disk and shutdown are custody stops).
+      const ender = new AbortController();
+      const end = (reason: unknown): void => {
+        if (!ender.signal.aborted) ender.abort(reason instanceof Error && !(reason instanceof PauseNowSignal) ? reason : new RetainedRecoveryStop());
+      };
+      void hold.whenLatched().then(() => end(new CredentialSwitchSignal()));
+      const watched = [steering.lifecycleSignal(), flight.cancel.signal, steering.terminalLifecycleSignal(), this.shutdownSignal.signal];
+      const listeners = watched.map(signal => {
+        const fire = (): void => end(signal.reason);
+        if (signal.aborted) fire(); else signal.addEventListener("abort", fire, { once: true });
+        return () => signal.removeEventListener("abort", fire);
+      });
+      try {
+        await this.awaitResumedDelivery(runId, steering, batcher, runLog, ender.signal);
+      } catch (err) {
+        if (err instanceof TransientRecoveryError) stop("delivery_unreadable");
+        this.retainedLifecycleGuard(flight);
+        throw err;
+      } finally {
+        for (const remove of listeners) remove();
+      }
+      this.retainedLifecycleGuard(flight);
+      if (hold.latched()) stop("switch_latched");
+      if (steering.sawLegacyInputs()) stop("legacy_inputs");
+      const pending = steering.peekHandoffEvent(revision);
+      if (pending?.kind === "revise" || steering.hasCurrentRevise()) {
+        batcher.emit({ kind: "status", agent: "worker", payload: {
+          text: "a plan revision is queued for this gate; leaving the retained plan gate to the next claim" } });
+        // Known limit: while the row stays claimed the next claim's legacy retained recovery also stops before the executor can
+        // take the revise (it needs running), so later reclaims can repeat this stop until the owner acts. Revision-only handling
+        // at a claimed gate is a follow-up.
+        stop("revise_pending");
+      }
+      if (pending?.kind === "reject") {
+        requireOwnership(await readOwnership(), "claimed", "reject");
+        if (hold.latched()) stop("switch_latched");
+        if (steering.peekHandoffEvent(revision)?.kind !== "reject") stop("reject_unreadable");
+        const verdict = steering.takeResumedGateEvent();
+        if (verdict?.kind === "reject") throw new PlanRejectedError(verdict.reason, verdict.sourceGateRevision);
+        stop("reject_unreadable");
+      }
+      // 2. Present the unchanged gate once. The body is the builder's alone and must survive redaction unchanged.
+      const body = retainedHandoffReport(claim);
+      if (body === undefined) stop("report_unbuildable");
+      if (!isDeepStrictEqual(redactStrings(body, flight.redactText), body)) stop("report_redaction");
+      recheck("presentation");
+      const presented = await flight.reportState(body!, lifecycle());
+      if (!(presented.applied === true && presented.status === "awaiting_approval" && presented.gateRevision === revision))
+        stop("presentation_unconfirmed");
+      recheck("presented");
+      this.closeParkCharge(runId);
+      this.openQuestionIds.delete(runId);
+      steering.setGateRevision(revision);
+      this.gatedRuns.add(runId);
+      let deadlineAt: number | undefined;
+      if (this.planApprovalTimeoutMs > 0) {
+        deadlineAt = this.gateDeadlines.get(runId);
+        if (deadlineAt === undefined) {
+          deadlineAt = Date.now() + this.planApprovalTimeoutMs;
+          this.gateDeadlines.set(runId, deadlineAt);
+        }
+      }
+      // 3. Wait for a bound approve (or an end of the gate).
+      const ended = await this.awaitHandoffGate(flight, hold, generation, revision, deadlineAt);
+      this.retainedLifecycleGuard(flight);
+      if (ended !== "approve" && ended !== "reject" && ended !== "timeout") stop("gate_wait_ended");
+      recheck("gate_wait");
+      // The wait polls ownership on an interval, so a heartbeat can have readopted the row to running since the last read and an
+      // approve, a reject or the deadline can win the wait before the next poll. One fresh read runs BEFORE any verdict acts (and
+      // before the approve's take, so take, check and commit stay synchronous): a run no longer at this presented gate at this
+      // claim is a custody stop, never a failed report.
+      requireOwnership(await readOwnership(), "awaiting_approval", ended);
+      // The owner deadline on the handoff route is a custody stop, never a failed report: the api admits a failed report
+      // carrying expected_gate_revision only under a stamped plan_rejected stop (workersvc SetRunState), which a timer never
+      // supplies. Custody, clone and hold stay; the next reclaim re-presents the gate.
+      if (ended === "timeout") stop("handoff_deadline_custody_stop");
+      if (ended === "reject") {
+        const verdict = steering.takeResumedGateEvent();
+        if (verdict?.kind === "reject") throw new PlanRejectedError(verdict.reason, verdict.sourceGateRevision);
+        stop("reject_unreadable");
+      }
+      // 4. Approve: take, check and commit in one tick; the verdict acts only on a durable APPLIED.
+      const taken = steering.takeHandoffApprove();
+      if (taken === undefined || taken.verdict.kind !== "approve") {
+        if (taken !== undefined) steering.releaseHandoffApprove(taken.id);
+        stop("approve_untakable");
+      }
+      const approve = taken!;
+      if (steering.isCancelled() || steering.claimFence() !== undefined || hold.latched() || steering.hasCurrentRevise() || !intact()) {
+        steering.releaseHandoffApprove(approve.id);
+        stop("approve_precheck");
+      }
+      steering.commitHandoffApprove(approve.id);
+      try {
+        await steering.awaitReceiptSettlement(lifecycle());
+      } catch (err) {
+        // A DEFINITIVE give-up (the api refused the APPLIED) keeps today's visible failed arm. A non-definitive give-up (a
+        // deadline or attempt bound, InputReceiptError.definitive false) is uncertain: the APPLIED may still commit, so it is a custody stop. Cancel,
+        // a claim fence and shutdown keep precedence over both.
+        // steering aborts its lifecycle BEFORE it rejects the waiters, so the give-up usually arrives wrapped in ReceiptWaitInterrupted.
+        const given = isInputReceiptError(err) ? err
+          : err instanceof Error && err.name === "ReceiptWaitInterrupted" && isInputReceiptError((err as { interruption?: unknown }).interruption)
+            ? (err as { interruption?: unknown }).interruption : undefined;
+        const live = !steering.isCancelled() && steering.claimFence() === undefined && !flight.active?.shuttingDown && !this.shuttingDownGlobal;
+        if (live && given !== undefined) {
+          if ((given as { definitive?: boolean }).definitive !== true) stop("receipt_unconfirmed");
+          throw given;
+        }
+        this.retainedLifecycleGuard(flight);
+        if (err instanceof Error && err.name === "ReceiptWaitInterrupted") stop("receipt_wait_interrupted");
+        throw err;
+      }
+      recheck("receipt");
+      const outcome = steering.handoffApproveOutcome(approve.id);
+      this.retainedLifecycleGuard(flight);
+      if (outcome !== "active") stop(`approve_${outcome}`);
+      steering.closeGate("approve");
+      this.gateDeadlines.delete(runId);
+      this.gatedRuns.delete(runId);
+      this.gateResumes.delete(runId);
+      this.settleGateVerdict(flight, approve.verdict, undefined, false);
+      if (hold.latched()) stop("switch_latched");
+      recheck("running");
+      // S2: running, only after the durable approval.
+      const running = await flight.reportState({ status: "running", require_no_switch_pending: true }, lifecycle());
+      if (!(running.applied === true && running.status === "running")) stop("running_unconfirmed");
+      // Only a lift of this flight's exact admission entry on this ACK authorizes recovery.
+      // A replacement entry or a terminal sweep while the ACK was in flight stops this flight.
+      if (!intact() || !this.liftCustodyOnRunningAck(flight) || this.custody.isProtected(runId)) stop("custody_lift_refused");
+      flight.runningAckStatus = "running";
+      flight.handoffVerdict = approve.verdict as Extract<PlanVerdict, { kind: "approve" }>;
+      flight.handoffUnrecovered = false;
+    } catch (err) {
+      // Anything the api or the transport refused of a flagged report, a latched or tripped switch and a disk stop
+      // are custody stops, never a failure or a park.
+      if (err instanceof RetainedHandoffSendError || err instanceof CredentialSwitchSignal || err instanceof DiskParkSignal ||
+          isRunOwnershipLost(err, runId)) stop(err instanceof Error ? err.name : "error");
+      throw err;
+    }
+  }
+
+  /**
+   * The exact admission of the retained same-gate handoff. Returns the gate it re-presents, or undefined with nothing
+   * changed (the claim then takes today's path, C1 readoption included). Admitted means the custody authority protects
+   * the verified guarded hold, the custody flags are set and handoffUnrecovered is on; no await sits between the last
+   * identity re-check and that install.
+   */
+  private async admitRetainedHandoff(claim: ClaimResponse, flight: RunFlight): Promise<{ revision: number; generation: number } | undefined> {
+    const { runId, steering } = flight;
+    const generation = flight.claimGeneration;
+    const resume = this.gateResumes.get(runId);
+    const token = flight.registrationToken;
+    const nonce = this.client.registrationNonce();
+    if (flight.restoreRoute !== undefined || flight.restorePredecessor !== undefined || flight.memoryReceipt !== undefined ||
+        claim.eval_trial !== undefined && claim.eval_trial !== null || flight.freshResume !== undefined) return undefined;
+    if (flight.prologueSwitchHold === undefined) return undefined;
+    // C1: only a first running ACK of an UNAPPLIED `claimed` row is eligible; a readopted-to-running row never is.
+    if (flight.runningAckApplied !== false || flight.runningAckStatus !== "claimed") return undefined;
+    if (claim.resume_phase !== "awaiting_approval" || claim.plan_approved === true || claim.semantic_planning !== undefined ||
+        claim.resume_gate_retainable !== true || claim.auto_approve === true ||
+        !(claim.plan_cross_check_gated === true || claim.plan_cross_check_required === true)) return undefined;
+    if (isCodexBoundClaim(claim) || flight.executor.resumesAtGate !== true || flight.executor.consumesResumedGateVerdict !== true) return undefined;
+    if (resume === undefined || resume.presentationId === undefined || this.gatedRuns.has(runId) ||
+        resume.presentationId !== claim.resume_gate_presentation_id || resume.revision !== claim.resume_gate_revision) return undefined;
+    if (!Number.isSafeInteger(generation) || generation <= 0 || !this.client.protocolFeatures.includes(GATE_REVISION_FEATURE) ||
+        !this.client.hasHeldPublicationV2()) return undefined;
+    if (!nonce || token === undefined || flight.registerNonce !== nonce || retainedHandoffReport(claim) === undefined) return undefined;
+    const revision = resume.revision;
+    const same = (): boolean => flight.claimGeneration === generation && token !== undefined &&
+      this.snapshotRegistry?.currentRegistrationToken(runId) === token && this.client.registrationNonce() === nonce &&
+      !steering.isCancelled() && steering.claimFence() === undefined && flight.active?.shuttingDown !== true && !this.shuttingDownGlobal &&
+      this.gateResumes.get(runId) === resume && !this.gatedRuns.has(runId);
+    const signal = this.retainedLifecycleSignal(flight);
+    let exact: { holdId: string; repoId: string };
+    try {
+      const own = await this.getObservedRunOwnership(flight, signal);
+      if (!same() || own.status !== "claimed" || own.claim_generation !== generation || own.claim_released !== false ||
+          own.inventory_guarded !== true || own.gate_revision !== revision || own.cancellation_requested === true ||
+          (own.hold_reason !== null && own.hold_reason !== undefined)) return undefined;
+      // C2: the hold the claim inserted at G is the only bootstrap, found in the listing and then verified exactly.
+      const listing = await this.client.listRecoveryHolds(runId, signal);
+      if (!same() || listing?.run_id !== runId || !Array.isArray(listing.holds)) return undefined;
+      const guarded = listing.holds.filter(hold => hold?.generation === generation && hold.inventory_guarded === true);
+      if (guarded.length !== 1 || typeof guarded[0]!.hold_id !== "string") return undefined;
+      const expected = { holdId: guarded[0]!.hold_id, repoId: claim.repo.id };
+      const hold = await this.client.getExactRecoveryHold(runId, generation, expected, signal);
+      if (!same() || hold === undefined || hold.state !== "open" || hold.hold_id !== expected.holdId || hold.repo_id !== expected.repoId ||
+          hold.run_id !== runId || hold.generation !== generation || hold.live_run_id !== runId ||
+          hold.live_worker_id !== hold.original_worker_id || hold.current_claim_generation !== generation ||
+          hold.claim_released !== false || hold.run_status !== "claimed") return undefined;
+      exact = expected;
+    } catch (err) {
+      flight.runLog.debug?.("retained same-gate handoff: admission read failed; not admitted", { run_id: runId, error: errMessage(err) });
+      return undefined;
+    }
+    // Re-checked synchronously with the install: no await between.
+    if (!same()) return undefined;
+    try {
+      this.custody.protect({ runId, generation, registrationToken: token!, registerNonce: nonce, holdId: exact.holdId, repoId: exact.repoId });
+    } catch (err) {
+      // A lower-generation bootstrap never downgrades the installed protection, which stays; this flight takes today's path.
+      flight.runLog.warn("retained same-gate handoff: custody entry refused; handoff not admitted", { run_id: runId, error: errMessage(err) });
+      return undefined;
+    }
+    flight.preserveRecoveryClone = true;
+    flight.preserveSession = true;
+    flight.keepGuardedInventoryOpen = true;
+    flight.retainedLocalCustody = true;
+    flight.handoffUnrecovered = true;
+    flight.handoffGateResume = resume;
+    flight.runLog.info("retained same-gate handoff admitted", { run_id: runId, generation, gate_revision: revision });
+    return { revision, generation };
+  }
+
+  /**
+   * The handoff's approval wait: ends on the first of an approve, a reject, a cancel, a queued revise, a latched
+   * credential switch, an ownership divergence (re-read every handoffOwnershipIntervalMs: status other than
+   * awaiting_approval at this generation and gate revision, or a released claim), the lifecycle ending, or the
+   * owner deadline. whenLatched() is raced here and never awaited alone (it stays pending when the hold closes
+   * without a latch). Never rejects; it consumes nothing.
+   */
+  private awaitHandoffGate(
+    flight: RunFlight, hold: NonNullable<RunFlight["prologueSwitchHold"]>, generation: number, revision: number,
+    deadlineAt: number | undefined,
+  ): Promise<"approve" | "reject" | "timeout" | "stop"> {
+    const { steering, runId } = flight;
+    const lifecycle = this.retainedLifecycleSignal(flight);
+    return new Promise(resolve => {
+      const stopRead = new AbortController();
+      // One combined signal for every ownership read (a per-iteration AbortSignal.any would accumulate dependents).
+      const readSignal = AbortSignal.any([lifecycle, stopRead.signal]);
+      let over = false;
+      let timer: NodeJS.Timeout | undefined;
+      let unobserve = (): void => undefined;
+      const end = (result: "approve" | "reject" | "timeout" | "stop"): void => {
+        if (over) return;
+        over = true;
+        unobserve();
+        if (timer) clearTimeout(timer);
+        lifecycle.removeEventListener("abort", onAbort);
+        stopRead.abort();
+        resolve(result);
+      };
+      const onAbort = (): void => end("stop");
+      const check = (): void => {
+        if (over) return;
+        // An already-aborted lifecycle never fires its listener: a shutdown between the S3 response and the attach lands here.
+        if (lifecycle.aborted || steering.sawLegacyInputs() || steering.isCancelled() || steering.claimFence() !== undefined || hold.latched()) return end("stop");
+        const event = steering.peekHandoffEvent(revision);
+        if (event === undefined) return;
+        end(event.kind === "approve" ? "approve" : event.kind === "reject" ? "reject" : "stop");
+      };
+      unobserve = steering.observeGateInputs(check);
+      lifecycle.addEventListener("abort", onAbort, { once: true });
+      void hold.whenLatched().then(() => end("stop"));
+      if (deadlineAt !== undefined) {
+        timer = setTimeout(() => end("timeout"), Math.max(0, deadlineAt - Date.now()));
+        timer.unref?.();
+      }
+      const sleep = (ms: number): Promise<void> => new Promise(done => {
+        const onStop = (): void => { clearTimeout(t); done(); };
+        // The listener leaves with the timer, so a long wait holds one listener, not one per interval.
+        const t = setTimeout(() => { stopRead.signal.removeEventListener("abort", onStop); done(); }, ms);
+        t.unref?.();
+        stopRead.signal.addEventListener("abort", onStop, { once: true });
+      });
+      void (async () => {
+        while (!over) {
+          await sleep(this.handoffOwnershipIntervalMs);
+          if (over) return;
+          try {
+            const own = await this.getObservedRunOwnership(flight, readSignal);
+            if (over) return;
+            if (own.status !== "awaiting_approval" || own.claim_generation !== generation || own.claim_released === true ||
+                (own.gate_revision !== undefined && own.gate_revision !== revision)) return end("stop");
+          } catch (err) {
+            if (isRunOwnershipLost(err, runId)) return end("stop");
+            // An unreadable ownership is unknown, not a divergence: keep waiting (the S2 fence is the backstop).
+          }
+        }
+      })();
+      check();
+    });
+  }
+
   /** At most three durably precharged iterations per server recovery episode.
    * A newer episode with a fresh owned claim can renew budget exhaustion. Adoption failure
    * needs an unconsumed raw owner grant and a newer owned claim; other blockers persist.
@@ -33091,13 +34042,23 @@ export class RunRunner {
     // iteration. Active wins over unknown. Absent never permits adoption; it only selects the generic park text.
     let adoptionRefusal: RetainedAdoptionRefusal | undefined;
     let callbackRefusal: RetainedAdoptionRefusal | undefined;
-    const noteCallbackRefusal = (refusal: RetainedAdoptionRefusal): false => {
-      if (callbackRefusal !== "secret_remediation_active") callbackRefusal = refusal;
+    // Issue #4918: the display-only evidence behind the same refusals, set and reset at exactly the same points: the
+    // callback's own (`callbackEvidence`, with the same "an active one is not overwritten" rule) and the merged one
+    // the park reports (`adoptionEvidence`). Nothing decides adoption from either.
+    let adoptionEvidence: RemediationHold | undefined;
+    let callbackEvidence: RemediationHold | undefined;
+    const noteCallbackRefusal = (refusal: RetainedAdoptionRefusal, evidence?: RemediationHold): false => {
+      if (callbackRefusal !== "secret_remediation_active") {
+        callbackRefusal = refusal;
+        callbackEvidence = evidence;
+      }
       return false;
     };
     // An `unknown` probe after the operation signal or the iteration deadline fired says nothing about the evidence.
-    const refuseRelation = (relation: "ancestor" | "unknown", interrupted: boolean): false =>
-      relation === "unknown" && interrupted ? false : noteCallbackRefusal(relationRefusal(relation));
+    // `reached` is the hold an ancestor relation explains; an unknown one is an unavailable proof.
+    const refuseRelation = (relation: "ancestor" | "unknown", interrupted: boolean, reached: RemediationHold): false =>
+      relation === "unknown" && interrupted ? false
+        : noteCallbackRefusal(relationRefusal(relation), relation === "ancestor" ? reached : { reason: "proof_unavailable" });
     const fail = async (): Promise<never> => {
       this.retainedLifecycleGuard(flight);
       // Deadline expiry can reclassify a failed iteration, but only persisted readback
@@ -33157,11 +34118,14 @@ export class RunRunner {
         try {
           await this.git.withRecoveryOperation(this.retainedLifecycleSignal(flight), Date.now() + this.codexBoundaryDeadlineMs,
             async () => {
-              adoptionRefusal = await this.git.classifyBlockedRemediationAdoption(bare, branch, key, expectedSource);
+              const classified = await this.git.classifyBlockedRemediationAdoption(bare, branch, key, expectedSource);
+              adoptionRefusal = classified?.refusal;
+              adoptionEvidence = adoptionHoldOf(classified?.refusal, classified?.root);
             });
         } catch (error) {
           if (error instanceof CredentialSwitchSignal) throw error;
           adoptionRefusal = undefined;
+          adoptionEvidence = undefined;
         }
         this.retainedLifecycleGuard(flight);
       }
@@ -33221,8 +34185,12 @@ export class RunRunner {
         // The detail rides only a park whose final blocker is still adoption_failed (a deadline can rewrite it) and
         // whose persisted readback agrees (the enclosing condition); the api feature gate is applied by the park.
         const detail = blocker === "adoption_failed" ? adoptionRefusal : undefined;
+        // Issue #4918: the wire evidence is built here, synchronously and without a new await, only for a defined
+        // detail on an api that advertised it, and only when its reason pairs with that detail.
+        const evidence = detail !== undefined && this.client.hasFeature(RETAINED_ADOPTION_EVIDENCE_FEATURE)
+          ? adoptionEvidenceWire(detail, adoptionEvidence, evidenceContextOf(flight)) : undefined;
         if (quiescent && await this.parkRetainedRecoveryExhausted(flight, "retained_recovery_adoption_failed",
-          detail === undefined ? undefined : { detail }))
+          detail === undefined ? undefined : { detail, ...(evidence ? { evidence } : {}) }))
           throw new RetainedRecoveryStop();
       }
       if (persistence === "" && persisted?.recovery?.stage === "blocked" && persisted.recovery.blocker === "budget_exhausted" &&
@@ -33552,6 +34520,7 @@ export class RunRunner {
                   selfContained: this.retainedSuccessorSelfContained(claim, flight),
                   admitRemediationSource: async input => {
                     callbackRefusal = undefined;
+                    callbackEvidence = undefined;
                     this.retainedLifecycleGuard(flight);
                     assertOldFacts(input.flaggedOIDs);
                     if (!record || input.runId !== source.runId || input.clonePath !== source.clonePath ||
@@ -33563,11 +34532,12 @@ export class RunRunner {
                       deferredRestrictions = { tip: input.sourceTip, findings: scan.findings };
                       this.latchRemediationFindings(flight, bare, branch, scan.findings);
                       this.noteTrustedFinding(flight, bare, branch, "scan");
-                      return noteCallbackRefusal("secret_remediation_active");
+                      return noteCallbackRefusal("secret_remediation_active",
+                        { reason: "finding_on_source", findings: scan.findings });
                     }
                     this.retainedLifecycleGuard(flight);
                     assertOldFacts(input.flaggedOIDs);
-                    if (!scan.trusted) return noteCallbackRefusal("remediation_proof_unknown");
+                    if (!scan.trusted) return noteCallbackRefusal("remediation_proof_unknown", { reason: "proof_unavailable" });
                     const roots = [...new Set([...input.restrictedRoots, ...(flight.remediationRestrictions?.roots ?? [])])];
                     const executionTip = input.executionTip ?? input.sourceTip;
                     const floors = [...new Set([executionTip,
@@ -33583,7 +34553,9 @@ export class RunRunner {
                       const relation = await this.git.ancestry(bare, root, input.sourceTip);
                       this.retainedLifecycleGuard(flight);
                       assertOldFacts(input.flaggedOIDs);
-                      if (relation !== "divergent") return refuseRelation(relation, signal.aborted || Date.now() >= iteration.deadline);
+                      if (relation !== "divergent")
+                        return refuseRelation(relation, signal.aborted || Date.now() >= iteration.deadline,
+                          { reason: "restricted_root_reachable", root });
                     }
                     // Parser-bounded roots and range/published floors; a failed proof stops adoption.
                     // Every probe retains the existing recovery signal and deadline.
@@ -33592,7 +34564,9 @@ export class RunRunner {
                         const relation = await this.git.ancestry(bare, root, floor);
                         this.retainedLifecycleGuard(flight);
                         assertOldFacts(input.flaggedOIDs);
-                        if (relation !== "divergent") return refuseRelation(relation, signal.aborted || Date.now() >= iteration.deadline);
+                        if (relation !== "divergent")
+                          return refuseRelation(relation, signal.aborted || Date.now() >= iteration.deadline,
+                            { reason: "restricted_root_on_related_tip", root, probedTip: floor });
                       }
                     this.retainedLifecycleGuard(flight);
                     assertOldFacts(input.flaggedOIDs);
@@ -33627,7 +34601,7 @@ export class RunRunner {
           } catch (error) {
             if (deferredRestrictions)
               await this.persistRemediationRestrictions(flight, bare, branch,
-                deferredRestrictions.tip, deferredRestrictions.findings);
+                deferredRestrictions.tip, deferredRestrictions.findings, undefined, { callSite: "adoption_callback" });
             throw error;
           }
           const attempt = newRunAttempt(claim.run_id, claim.claim_generation, successor.path,
@@ -33674,7 +34648,8 @@ export class RunRunner {
           // Close old active permission under the independently restored new binding. The exact
           // immutable S was scanned clean; this writer creates no origin grant.
           if (admittedSourceTip && admittedExecutionTip === admittedSourceTip)
-            await this.persistRemediationScan(flight, bare, branch, admittedSourceTip, []);
+            await this.persistRemediationScan(flight, bare, branch, admittedSourceTip, [], undefined, undefined,
+              { callSite: "adoption_callback" });
           flight.batcher.emit({ kind: "status", agent: "worker", payload: {
             text: "retained work verified on a fresh local attempt; predecessor sources and custody retained",
           } });
@@ -33690,7 +34665,15 @@ export class RunRunner {
         adoptionRefusal = blocker !== "adoption_failed" ? undefined
           : gitRefusal === "secret_remediation_active" || callbackRefusal === "secret_remediation_active"
             ? "secret_remediation_active" : gitRefusal ?? callbackRefusal;
+        // Issue #4918: the same merge for the evidence, the stronger of the callback's and git's (the callback's on a tie).
+        // Within one iteration at most one side is set today: every callback note returns false, so git throws its
+        // unannotated "admission required" error (pinned by git-remediation-adoption-refusal.test.ts), and git annotates
+        // a remediation refusal only before the callback runs or after it returned true (it clears its evidence first).
+        // The merge is therefore defensive, mirroring the refusal merge above; strongerHold's order is unit-tested.
+        adoptionEvidence = blocker !== "adoption_failed" ? undefined
+          : strongerHold(callbackEvidence, adoptionHoldOf(gitRefusal, retainedAdoptionRoot(error)));
         callbackRefusal = undefined;
+        callbackEvidence = undefined;
         flight.runLog.warn("retained recovery iteration failed; reserved budget retained", {
           iteration: iteration.attempts, ...formatRetainedRecoveryDiagnostic(error, flight.redactText),
         });
@@ -34289,6 +35272,9 @@ export class RunRunner {
     releaseSwitchDefer?: () => void,
     // Issue #4806: where an ordinary human gate (no associated checked gate) keeps its published wait.
     gateWaitSlot?: { set(wait: () => Promise<PlanVerdict>): symbol; clear(gate: symbol): void },
+    // Issue #4939: set only for a human gate on a Claude cross-checked claim. An approve verdict hands the presented gate's proof
+    // to it, and it confirms `running` (or defers the confirmation behind a credential switch) before the verdict is returned.
+    confirmApprovedRunning?: (proof: PresentedGateProof) => Promise<"confirmed" | "deferred">,
   ): Promise<PlanVerdict> {
     // PRD #1795 (decision 6): nothing is confirmed until THIS gate's own applied awaiting_approval
     // ACK says which revision it published, so a verdict bound to an earlier gate cannot act on
@@ -34491,6 +35477,8 @@ export class RunRunner {
     let appliedAck: StateAck | undefined;
     let epoch: number;
     let pendingSwitchDefer = releaseSwitchDefer;
+    // Issue #4939: this gate's own confirmed presentation (the applied awaiting_approval ACK), kept for every re-joined wait.
+    let presentedProof: PresentedGateProof | undefined;
     // Issue #4806: release at the verdict wait only after this presentation applied or was explicitly declined.
     let gatePersisted = false;
     let gateDeclined = false;
@@ -34543,6 +35531,7 @@ export class RunRunner {
       steering.setGateRevision(ack.gateRevision);
     gatePersisted = ack.applied === true && ack.status === "awaiting_approval";
     gateDeclined = ack.applied === false;
+    if (gatePersisted) presentedProof = { reconciliation: ack.reconciliation, gateRevision: ack.gateRevision, presentationId: request.presentation_id };
     if (this.gatedRuns.has(runId)) steering.bumpEpoch();
     else this.gatedRuns.add(runId);
     epoch = steering.currentEpoch();
@@ -34600,6 +35589,11 @@ export class RunRunner {
         // A buffered approval cannot restart the witnessed source.
         throw new RetainedRecoveryStop();
       }
+      // Issue #4939: a human approve on a Claude cross-checked gate admits no implementation turn until the worker holds a
+      // confirmed `running` that proves the exact claim, this presented gate and no pending switch. Before the gate state is
+      // closed: a refusal ends the flight with the gate untouched, and a switch defers the confirmation to the loop top.
+      if (!witness && v.kind === "approve" && confirmApprovedRunning)
+        await confirmApprovedRunning(presentedProof ?? { reconciliation: undefined, gateRevision: undefined, presentationId: undefined });
       if (witness && v.kind === "revise") {
         try {
           const running = await reportState({ status: "running" }) as StateAck;

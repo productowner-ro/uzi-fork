@@ -591,6 +591,11 @@ export interface RunContext {
    * a fenced claim ends quietly. Absent on the stub/test executors ⇒ today's behaviour.
    */
   takeResumedGateEvent?(signal?: AbortSignal): Promise<PlanVerdict | undefined>;
+  /** Issue #4158: the approve a retained same-gate handoff already took, applied and reported `running` for. An
+   *  executor resumed at the gate (`resumeAtGate`) uses it as the gate's verdict instead of presenting the plan:
+   *  it runs no ctx.gatePlan, and a flight carrying it wires no ctx.takeResumedGateEvent. Approve only, with
+   *  no canonical bundle. */
+  resumedGateVerdict?: Extract<PlanVerdict, { kind: "approve" }>;
   /** Only human revision drivers call this after typed provider exhaustion or measured Codex silence.
    * Resolves to redrive, or throws controls / PlanRevisionReplacedError to exit this driver.
    * The runner must prove ownership before resolving; unknown ownership permits no provider start.
@@ -873,6 +878,13 @@ export interface RunContext {
    * runner's outer catch, byte-identical to the pre-fix behaviour.
    */
   attemptCredentialSwitch?(opts?: { site: InPlaceSwitchSite; laneSettled: boolean; signal?: unknown }): Promise<"released" | "gave_up" | "applied">;
+  /**
+   * Issue #4939: the last synchronous check before an IMPLEMENTATION provider turn is built (not a plan or revision turn).
+   * Throws when the flight must not start the turn: a CredentialSwitchSignal for a switch pending on this claim (the
+   * implement-turn catch serves it in place, then re-drives), or a retained-recovery stop when a human approve's `running`
+   * confirmation is still unproven. A no-op on a run whose approve armed no admission latch. Absent on stub/test executors.
+   */
+  admitImplementationTurn?(): void;
   /** Codex-only settled-boundary coordinator; only confirmed continuations return. */
   attemptCodexCredentialSwitch?(opts: { site: InPlaceSwitchSite; laneSettled: boolean }): Promise<"continued_A" | "resumed_B" | "fresh_B">;
   /**
@@ -1263,6 +1275,9 @@ export interface Executor {
    * so the runner bumps the epoch at its first gate. Either way the runner's gatePlan reads the
    * replayed backlog before it reports awaiting_approval. */
   readonly resumesAtGate?: boolean;
+  /** Issue #4158: true when run() consumes RunContext.resumedGateVerdict at a resumed gate. Only the Claude SDK
+   * executor sets it; the runner admits a retained same-gate handoff for no other executor. */
+  readonly consumesResumedGateVerdict?: boolean;
   /**
    * Issue #1766: settle the executor's live execution registry for a CREDENTIAL-FREE capture
    * after a vault-locked or unknown-refresh credential deferral: refuse new launches, reap every root and drain

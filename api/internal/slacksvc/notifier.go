@@ -83,6 +83,9 @@ type NotifierStore interface {
 	// SetSlackRunQuestion records which question the run's thread already carries, so a
 	// re-park on the SAME question after a worker death does not post it twice.
 	SetSlackRunQuestion(ctx context.Context, arg store.SetSlackRunQuestionParams) (store.SlackRunMessage, error)
+	// ClearSlackRunQuestionIf retires the recorded question card (issue #4869): a compare-and-swap
+	// on the shown card (question_id + question_ts), fenced to the anchor. No row = it moved on.
+	ClearSlackRunQuestionIf(ctx context.Context, arg store.ClearSlackRunQuestionIfParams) (store.SlackRunMessage, error)
 	// SetSlackRunMilestoneNotified records the last completed-milestone COUNT the notifier
 	// posted a `🧩 N/M` thread line for (PRD #122 M4), generation-guarded so a redelivered
 	// `running` report cannot re-post a line the thread already carries. Distinct from
@@ -123,6 +126,11 @@ type Poster interface {
 	// is the notification/plain-text fallback. Used for the link-confirmation DM
 	// (Confirm / Not me) and the approval gate (Approve / Reject).
 	PostBlocks(ctx context.Context, channelID, threadTS, fallbackText string, blocks []slack.Block) (string, error)
+	// PostThreadBroadcast posts a Block Kit thread reply that Slack also shows in the
+	// conversation (reply_broadcast), through the same single send as PostBlocks. threadTS is
+	// required: an empty one is refused before any request. Used only for a run's terminal reply
+	// (#5022).
+	PostThreadBroadcast(ctx context.Context, channelID, threadTS, fallbackText string, blocks []slack.Block) (string, error)
 	// UpdateBlocks edits a message in place to a new Block Kit body (fallbackText is
 	// the plain-text fallback). The gate flow swaps its buttons for a reject-pending
 	// or resolved state, which a text-only Update could not do.
@@ -220,8 +228,12 @@ type Notifier struct {
 	// verifier gates every outbound run call on the owner's current verified DM (PRD #4845).
 	verifier *DeliveryVerifier
 	// prefs reads the owner's notification preferences and records what they held back (PRD #4849).
+	// When it is also a QuietStore it carries the quiet window and the deferral writes (PRD #4850).
 	// nil until wired via WithNotifyPrefs; unwired, every owner is on the defaults.
 	prefs NotifyPrefsStore
+	// cardDetails reads the owner's show_run_details preference (issue #4952). nil until wired via
+	// WithCardDetails; unwired, every active card renders compact.
+	cardDetails CardDetailsStore
 	// anchorMoved are the OnAnchorMoved listeners, called from the writer or drain goroutine after a swap.
 	anchorMoved []func(runID uuid.UUID, old, replacement store.SlackRunMessage)
 	// homeMarker is the App Home change signal (SetHomeMarker); nil = off. Read by every goroutine
@@ -246,6 +258,20 @@ type Notifier struct {
 	// claimer reconciles a stuck Slack gate claim before the notifier re-cards or closes the
 	// gate (PRD #4847). Nil (tests, or a deployment that never wires it) skips reconciliation.
 	claimer GateClaimer
+
+	// bootID is this process's id for scheduled sends (WithBootID, PRD #4850): the owner_instance of
+	// every claim it makes. Zero keeps the scheduler off.
+	bootID uuid.UUID
+	// sched is the scheduler Run builds when it is on; the drain reads it for scheduled events.
+	sched *scheduler
+	// schedProgress counts what the scheduler and its drain have done (ScheduledQuiesced). It lives on
+	// the notifier, not the scheduler, because Run assigns sched on its own goroutine.
+	schedProgress schedProgress
+	// lazyTZ holds the owners with a background zone fetch running (lazyTZRefresh).
+	lazyTZ sync.Map
+	// digestSource reads the data the daily digest renders besides its own tables (WithDigestSource,
+	// digest.go). nil keeps the scheduler from selecting digests.
+	digestSource DigestSource
 }
 
 // SetGateClaimer wires the claim seam the notifier reconciles a 'submitting' gate through. Call
@@ -355,6 +381,11 @@ type notifyEvent struct {
 	// kind is the notifications.kind of the notification (SlackRender.Kind); empty or unknown
 	// classifies as account (classOfKind, PRD #4849).
 	kind string
+	// notificationID and runID are the notifications row's id and run (SlackRender.NotificationID
+	// and RunID; Nil = none). A quiet-hours deferral carries them, so its row never depends on the
+	// notifications row still existing when the summary is drained (PRD #4850).
+	notificationID uuid.UUID
+	runID          uuid.UUID
 }
 
 // healthEvent is a run-health flag change (PRD #47 M4). nudge is set only when the
@@ -420,7 +451,7 @@ func (n *Notifier) PublishNotification(userID uuid.UUID, r notifysvc.SlackRender
 		r.DeliveryID = uuid.Nil
 	}
 	select {
-	case n.notifyCh <- notifyEvent{userID: userID, title: r.Title, body: r.Body, link: r.Link, linkLabel: r.LinkLabel, emoji: r.Emoji, facts: r.Facts, deliveryTag: r.DeliveryTag, codexAccount: r.CodexAccount, credential: r.Credential, deliveryID: r.DeliveryID, kind: r.Kind}:
+	case n.notifyCh <- notifyEvent{userID: userID, title: r.Title, body: r.Body, link: r.Link, linkLabel: r.LinkLabel, emoji: r.Emoji, facts: r.Facts, deliveryTag: r.DeliveryTag, codexAccount: r.CodexAccount, credential: r.Credential, deliveryID: r.DeliveryID, kind: r.Kind, notificationID: r.NotificationID, runID: r.RunID}:
 	default:
 		n.logger.Warn("slack: notifier queue full, dropping notification", "user", userID.String())
 	}
@@ -516,10 +547,29 @@ func (n *Notifier) Run(ctx context.Context) {
 		n.cards.run(ctx)
 	}()
 	defer writer.Wait()
+
+	// The scheduler (PRD #4850) is a second goroutine that only selects and enqueues; the work
+	// itself runs in this loop, interleaved with the events above. A nil channel never fires, so a
+	// notifier without a scheduler is unchanged. Claims no live sender holds are resolved before the
+	// first event is handled.
+	var schedCh <-chan schedEvent
+	if n.sched = n.newScheduler(); n.sched != nil {
+		n.sched.recoverAtStart(ctx)
+		schedCh = n.sched.ch
+		var sched sync.WaitGroup
+		sched.Add(1)
+		go func() {
+			defer sched.Done()
+			n.sched.run(ctx)
+		}()
+		defer sched.Wait()
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case ev := <-schedCh:
+			n.handleScheduled(ctx, ev)
 		case ev := <-n.ch:
 			n.handle(ctx, ev)
 		case ev := <-n.notifyCh:

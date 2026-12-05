@@ -110,7 +110,7 @@ type Client interface {
 	CreateProvider(ctx context.Context, req apitypes.ProviderCreateRequest) (apitypes.ProviderDTO, error)
 	EditProvider(ctx context.Context, id string, req apitypes.ProviderPatchRequest) (apitypes.ProviderDTO, error)
 	RetireProvider(ctx context.Context, id string) (apitypes.ProviderDTO, error)
-	TestProvider(ctx context.Context, id string) (*apitypes.ProviderProbeDTO, error)
+	TestProvider(ctx context.Context, id string) (apitypes.ProviderTestResultDTO, error)
 	// SetClaudeProviderSource selects (id non-nil) or clears (nil) the caller's Claude model-provider
 	// source via PUT /api/me/providers/claude-source and returns the id the server now reports (nil
 	// once cleared). An unusable provider (retired, keyless, not allowlisted) is a 409 with reason
@@ -277,11 +277,13 @@ type Client interface {
 	// GetMySlackPrefs reads the caller's Slack notification preferences (PRD #4849):
 	// GET /api/me/slack/prefs. RequireUser, so a uzc_ token reaches it. A server that predates the
 	// route answers 404 (ExitNotFound).
-	GetMySlackPrefs(ctx context.Context) (apitypes.SlackNotifyPrefsDTO, error)
+	// The reply says whether the server sent digest_at (SlackPrefsReply.DigestReported), which a
+	// server that predates the daily digest (#4850 M2) does not.
+	GetMySlackPrefs(ctx context.Context) (SlackPrefsReply, error)
 	// SetMySlackPrefs saves a partial update of the caller's Slack notification preferences:
 	// PUT /api/me/slack/prefs. Only the non-nil fields of req are sent; the server keeps the stored
 	// value for an omitted class and answers the effective preferences. An admin_ro token gets 403.
-	SetMySlackPrefs(ctx context.Context, req SlackPrefsUpdate) (apitypes.SlackNotifyPrefsDTO, error)
+	SetMySlackPrefs(ctx context.Context, req SlackPrefsUpdate) (SlackPrefsReply, error)
 	ListRepos(ctx context.Context) ([]apitypes.RepoDTO, error)
 	// DeleteRepo removes a single repo: DELETE /api/repos/{id}, 204 on success
 	// (PRD #357 M3). The server only removes a DISABLED repo and refuses one that

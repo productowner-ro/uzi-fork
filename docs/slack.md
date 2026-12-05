@@ -154,16 +154,19 @@ with the bot, so the sender is already `uzi`. Glyph legend:
 - **Live run card**: the run's first DM (the root message) is a card that uzi
   edits in place as the run progresses; edits never send a new
   notification, so it stays quiet while the thread carries the alerts. It
-  shows the same run state the web page does: status, a progress bar and
-  percent, the current milestone and phase, the model-written
-  [Now](./run-activity.md#now-summary) note (when your Now setting is on),
-  the last activity (agent, tool, detail and when), when the run started, the
-  time budget used of the total (refreshed at most every 10 minutes while the
-  run is idle), the harness and model (the observed ones, or the configured
-  ones before the run reports), tokens in and out, and a link to the PR once
-  there is one. Cost appears only for metered usage: a subscription credential
+  shows the run's state: status, a progress bar and percent, the current
+  milestone and phase, any health warning and the deadline when shown, and a
+  link to the PR once there is one. While the run is active the card is
+  **compact** by default; turning on [Run card details](#run-card-details)
+  adds the model-written [Now](./run-activity.md#now-summary) note (when your
+  Now setting is on), the last activity (agent, tool, detail and when), when
+  the run started, the time budget used of the total (refreshed at most every
+  10 minutes while the run is idle), the harness and model (the observed ones,
+  or the configured ones before the run reports), and tokens in and out. Cost
+  appears only for metered usage: a subscription credential
   shows `subscription`, a run whose provider reported no cost shows
   `cost unavailable`, and a run with no usage yet shows nothing, never `$0`.
+  The finished card shows its tokens and cost line in both modes.
   The milestones appear as a native Slack plan block; a workspace that
   rejects that block gets a plain list instead. Times are Slack date tokens,
   so each viewer sees them in their own timezone. Until the run ends, the
@@ -171,8 +174,10 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   plus an **Extend** button
   while the run is close to its time limit or parked at it, each only while
   the card's run row agrees with the run (see **Card controls** below); the
-  plan, gate card, question, milestone lines, health nudges and final reply
-  stay in the thread, where you approve, answer and steer. When the run ends
+  plan, gate card, question, milestone lines and health nudges stay in the
+  thread, where you approve, answer and steer. The run's final reply is also
+  a thread reply, and Slack additionally shows that same single message in the
+  DM conversation, as a reference to the thread reply. When the run ends
   the card shows the final state, without buttons.
 - **Card controls**: a card of a run that has not finished ends with an
   action row, the last row before the `Updated … · Open in uzi` footer: a
@@ -310,7 +315,8 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   current linked DM. If you relink Slack to another member, the next refresh
   posts a fresh card in the new DM and re-posts the open gate or question in
   its thread; the old message stops being edited, and pressing a button on it
-  is refused with a short notice. Gate and question edits follow the same
+  is refused with a short notice. The final reply's appearance in the DM
+  conversation comes from the same send, so it follows the same check. Gate and question edits follow the same
   rules: each one re-reads your current linked DM first, so once a relink is
   seen they stop editing the old message. The one exception: an edit that
   already passed its final check before the relink was swapped in may still
@@ -398,7 +404,8 @@ with the bot, so the sender is already `uzi`. Glyph legend:
 
   A button or the form answers **once**: a second press, or the same press
   racing from two devices, gets **Already submitted** and sends nothing. A
-  thread reply is different: repeat replies are still accepted, as before,
+  thread reply is different: repeat replies are still accepted, as before
+  (except on a card refreshed after you already answered, below),
   but a reply also counts as the answer, so the buttons stop working
   afterwards. When the run moves on from the question for any reason (it
   was cancelled, requeued, timed out or answered from the web or CLI) the
@@ -417,6 +424,31 @@ with the bot, so the sender is already `uzi`. Glyph legend:
     screen and you reply meaning the older one, your words go to the newer
     question, because both replies land in the same thread and look identical.
     Answer the question at the bottom of the thread.
+  - **A changed question gets a fresh card.** A thread reply is bound to the
+    question payload the card displayed. When the run asks the same question
+    again with different content (same question id, changed questions or
+    options), uzi edits the old card to read "This card was refreshed. Answer
+    the latest question card when it appears." (best effort: only when Slack
+    accepts the edit) and posts a fresh card. If you opted decisions into
+    quiet hours, the fresh card waits for them. A thread reply sent before the
+    fresh card is refused with a note and records no answer. An identical
+    re-ask (for example after a requeue) keeps the same card and replies are
+    accepted as before.
+  - **A reply identifies the thread, not the card you read.** Slack gives uzi
+    no way to see which card you were looking at, so uzi orders replies by time
+    against the newest card. A reply sent after the fresh card is taken as an
+    answer to it, even if you typed it from the old card's text. That is the
+    binding issue #4869 chose (its option 2: post a new card on a changed
+    same-id re-park, so the existing ts ordering applies); the "refreshed" edit
+    on the old card is the mitigation.
+  - **Already answered, then changed.** If the question was already answered
+    from Slack and then comes back with changed content, the fresh card reads
+    **Answer submitted** and does not take thread replies. Answer it from uzi
+    (web or CLI) instead.
+  - **Upgrade re-cards open questions once.** Question cards open when uzi is
+    upgraded to this behaviour are re-carded once: a second card appears,
+    buttons on the old card stop working, and replies in flight at the upgrade
+    are refused. Answer the new card.
   - **One reply answers the whole card.** When the agent batches several
     questions into one message, cover them in a single reply; the agent reads
     it in full. It may re-ask anything you left unaddressed.
@@ -587,10 +619,10 @@ every class and behaves exactly as uzi did before this choice existed.
 
 | Class | What it covers | Choices | Default |
 |---|---|---|---|
-| Run finished (`outcome`) | A run's final reply in the thread: completed, failed, cancelled, plan rejected | Ping me / Card only | Ping me |
+| Run finished (`outcome`) | A run's final reply in the thread, also shown in the DM conversation (same single message): completed, failed, cancelled, plan rejected | Ping me / Card only | Ping me |
 | Progress (`progress`) | Milestone lines; the timed usage-limit pause line; `Publishing paused · forge unreachable`; and the plain `Resumed` line after any pause or hold that did not involve a credential switch (usage-limit clear, publishing again) | Ping me / Card only | Ping me |
 | Health (`health`) | Run health nudges: stalled, looping, near deadline, waiting for a worker, and the approval-idle reminder | Ping me / Card only | Ping me |
-| Automation (`automation`) | A scheduled run paused, a self-improvement cycle skipped, CI auto-fix halted, MR rework halted, a judge review ready | Ping me / Off | Ping me |
+| Automation (`automation`) | A scheduled run paused, a self-improvement cycle skipped, CI auto-fix halted, MR rework halted, a judge review ready | Ping me / Digest only / Off | Ping me |
 
 Set it in **Settings → Notifications** (the Slack section, under **Choosing
 what pings you**), or from the CLI with `uzi settings slack get` and `uzi
@@ -615,6 +647,9 @@ still is).
   guardrail and guard-role notices, custody and health episodes, link
   confirmation and test DMs, and any notification kind uzi does not know.
 
+These ignore your class choices. [Quiet hours](#quiet-hours) can still hold
+all of them except account notices, and decisions only if you opt in.
+
 **What Card only does.** It skips only the ping. The live card still updates,
 so the run's current state stays visible, and uzi's bookkeeping advances as if
 the reply had been posted. Switching back to **Ping me** therefore does not
@@ -629,12 +664,328 @@ redelivers on its own after you switch back follows your current choice.
 **What Automation = Off does.** The notice is not sent to Slack. uzi records it
 as handled by preference and does not retry it.
 
+**What Automation = Digest only does.** The notice is not sent as its own DM.
+It waits and appears in your next [daily digest](#daily-digest) instead. Digest
+only needs a daily digest time: see [Digest only](#digest-only).
+
 The same settings are available over the API: `GET /api/me/slack/prefs`
 returns your four choices and `PUT /api/me/slack/prefs` replaces the ones you
 send (omitted classes keep their value). The `PUT` takes a session cookie with
 CSRF or a `uzc_` CLI token; a read-only `uza_` admin token is refused. Values
-are `ping`, `card_only` and `off` as each class allows above; `digest_only` is
-reserved for a later digest feature and is refused.
+are `ping`, `card_only` and `off` as each class allows above; Automation also
+accepts `digest_only`, which needs a digest time (see [Digest only](#digest-only)).
+The same route carries
+[quiet hours](#quiet-hours): `quiet_start` and `quiet_end` (both `HH:MM`, sent
+together, or both `""` to turn quiet hours off), `decisions_respect_quiet`
+(boolean), and the read-only `tz` and `tz_source`. A single time, a malformed
+time (`24:00`, `7:00`, seconds) or equal times is refused with a 400. It also
+carries the [daily digest](#daily-digest) time as `digest_at`: `"HH:MM"` sets it,
+`null` (or `""`) turns the digest off, and leaving the key out keeps it. `GET`
+always returns the key, `null` when the digest is off; a server that predates
+the digest leaves it out, which is not the same as off. A malformed `digest_at`
+is refused with a 400.
+The route also carries [Run card details](#run-card-details) as
+`show_run_details` (boolean). A `PUT` that sends none of the settings is
+refused with a 400.
+
+### Run card details
+
+The live run card is compact by default. **Show run details** adds the detail
+lines back to the card of a run that is still active. It is off for everyone,
+including users who had Slack notifications before the setting existed, and it
+is separate from [what pings you](#choosing-what-pings-you): it changes what the
+card shows, never what pings or when.
+
+| | Compact (default) | Show run details on |
+|---|---|---|
+| Status line, body, holds and queue reason | shown | shown |
+| Progress, milestone and phase; the milestone plan | shown | shown |
+| Health warning, and the deadline when shown | shown | shown |
+| Merge/pull request link | shown | shown |
+| Cancel and Extend buttons, `Updated` footer | shown | shown |
+| Now note | hidden | shown |
+| Last activity (time, agent, tool, detail) | hidden | shown |
+| Start time, budget, harness and model, tokens and cost | hidden | shown |
+
+Health and the deadline stay on the compact card because they are state, not
+telemetry: with **Health** set to **Card only**, the card is where the warning
+shows. With details on, the card is the detailed card as before.
+
+It applies to active (non-terminal) cards only. The finished-run card, with its
+tokens and cost line, and [App Home](#app-home) are the same in both modes.
+
+Set it in **Settings → Notifications** (the **Show run details** checkbox),
+with `uzi settings slack set --show-run-details` (`--show-run-details=false` to
+go back to compact; `uzi settings slack get` prints `Run card details: shown`
+or `Run card details: hidden (compact card)`), or over the API with
+`show_run_details` on `PUT /api/me/slack/prefs`
+([CLI reference](./cli.md#slack-notification-settings)).
+
+**When the change shows.** Each card redraw reads your stored setting, and
+saving it does not redraw a card. The card changes at its next update: a run
+event, a decision, or routine reconciliation (which re-checks a card on a new
+event, a changed status or health, or a check older than 10 minutes). After the
+upgrade, an active card is redrawn compact on its next update, which can come
+from a run event, a decision, or routine reconciliation (the sweep re-checks a
+linked, notifications-on owner's active cards on a new event, a status or
+health change, or when the last check is over 10 minutes old), so an idle card
+may be redrawn at startup or shortly after.
+
+**When uzi cannot read the setting.** With no saved row, no store wired, or a
+failed read, the card renders compact and the write goes ahead: a lookup
+failure does not abort rendering. The lookup runs synchronously with its own
+2-second deadline, which cancels the read; the card update waits for the read to
+return, so a slow lookup can delay that update and the updates queued behind it.
+uzi makes no elapsed-time guarantee.
+
+**Rolling back.** The setting is a column added by a migration. Rolling back
+past that migration drops the column (the migration's `Down` drops it) and loses everyone's choice; upgrading
+again starts everyone at off. See also [Rolling back uzi](#rolling-back-uzi).
+
+### Quiet hours
+
+Quiet hours stop uzi from pinging you in Slack during a daily window, for
+example overnight. Whatever would have pinged you waits, and when the window
+ends uzi posts one **While you were away** DM instead of replaying each event.
+Set a window in **Settings → Notifications → Quiet hours** (two times and
+**Save quiet hours**), or with `uzi settings slack set --quiet 22:00-08:00`
+([CLI reference](./cli.md#slack-notification-settings)). It is off by default.
+The window is two times of day in your time zone; it may cross midnight
+(`22:00` to `08:00`), and the two times must differ.
+
+**What waits.** Inside the window, these do not post. Each waits for the
+summary instead:
+
+- the thread replies of Run finished, Progress and Health that are set to
+  **Ping me** (a class set to **Card only** stays card only, and an automation
+  class set to **Off** stays off);
+- automation notices set to **Ping me**;
+- the holds and replies that no class choice can turn off: holds that need you,
+  scope-capped completions, completions with a cross-check advisory, the
+  weekly-limit pause reply, and a resume that names a credential switch.
+
+**What still posts.**
+
+- **Account notices never wait**: vault locked, early limit reset, weekly limit
+  warning, guardrail and guard-role notices, custody and health episodes, link
+  confirmation and test DMs, and any notification kind uzi does not know.
+- **A run's live card and its first message.** The card keeps updating, and the
+  first message of a run that starts inside the window still notifies, as it
+  does for every [class choice](#choosing-what-pings-you).
+- **Decisions, unless you opt in.** The plan approval gate and questions post
+  immediately. Turn on **Let decisions wait too** (CLI:
+  `--decisions-respect-quiet`) to hold them as well. The switch is available
+  once a window is saved (in Settings; the API and CLI accept it at any time).
+
+**When the window ends.** uzi checks again before it posts anything:
+
+- A plan gate or question that waited is posted to the run's thread as a normal
+  actionable card, but only if the run still waits on that exact plan revision
+  or question. One you approved or answered elsewhere in the meantime, or a
+  plan revision that a newer one replaced, is dropped.
+- One **While you were away** DM lists what survived. Decision lines read
+  `Plan ready` or `Question`, the repository, issue number and title, and an **Open in uzi**
+  link (no link when uzi has no base URL configured); a decision whose card is
+  not yet posted ends with `waiting`, or `waiting, posting failed` after a
+  failed post, which uzi keeps retrying. The other lines are re-checked: a
+  progress line is dropped once the run has finished, a health line only while
+  the run is still flagged, and a hold only while the run is still held. A line
+  never claims a card exists. If nothing survives, no DM is sent. The summary
+  does not replay or broadcast any individual final reply.
+- If several windows passed (for example the API was down), one summary covers
+  all of them, however old; there is no lateness cut-off for quiet hours.
+- The DM lists at most 20 lines and ends with `N more in uzi` for the rest.
+  Each owner keeps at most 200 waiting informational lines, quiet-hours and
+  [Digest only](#digest-only) lines together (the oldest are folded into the
+  `N more` count); decisions are never dropped to make room.
+
+**Sent at most once.** Slack gives `chat.postMessage` no way to detect a
+duplicate, so uzi never resends a summary whose result is unknown. Each
+summary is recorded before it is sent. If Slack definitely refused it (rate
+limit, bad auth, channel gone and similar), uzi tries it at most three times in
+all (the first attempt and up to two retries). If the outcome is unknown (a timeout or a lost connection after the
+request, a Slack 5xx, or the API restarting mid-send), the summary is marked
+ambiguous and is **not** resent: the lines it covered are treated as handled,
+so a lost summary is not retried and can leave those lines unseen in Slack.
+A lost summary deletes no run or schedule from uzi: a run's live card still shows
+its current state and the web UI still shows your runs and schedules. The lines
+the summary carried were never posted to a thread (quiet hours held them instead
+of posting them), and a notification line has no card or thread at all (a
+schedule error, or a CI auto-fix or MR rework halt); uzi's notification record
+follows its own retention, so a lost summary can leave those lines unseen. uzi tries to post each waiting decision's card to its run's thread before
+the summary. If that post fails, the decision stays open in uzi and is retried
+separately, so for a while you may see neither the card nor the summary in
+Slack; the decision is always available in the web UI.
+
+**Time zone.** The window is read in the zone Slack reports for your linked
+account (the `tz` of `users.info`; the `users:read` scope is already in the app
+manifest above). The [daily digest](#daily-digest) time is read in the same
+zone. uzi fetches it when you link your account, when you save quiet hours or a
+digest time with no zone fetched for the current Slack account, and in the
+background (for owners with quiet hours or a digest time) when the last attempt
+is more than 24 hours old, so a given account is fetched at most once a day
+apart from the link confirmation. A failed fetch keeps the
+previous zone. If Slack reports no zone, or an unusable one, uzi uses **UTC**
+and Settings says "Times are using UTC: Slack did not report a time zone";
+`uzi settings slack get` and the `tz` and `tz_source` API fields (`slack` or
+`utc_fallback`) show the zone in use. Relinking, **Not me** and a re-match
+clear the stored zone, so a previous member's zone never schedules your DMs.
+Daylight-saving changes are handled by instant: a window end that falls in a
+skipped hour is the moment the clock jumps past it, and a repeated hour does not
+reopen a closed window or send a second summary.
+
+**Pacing.** Summary DMs, digests and decision re-posts are paced at the moment
+of the request so a burst of owners cannot flood Slack: at most one per second
+per channel and 30 per minute across all channels, at the lowest priority for
+the summary and the digest, and they back off on a Slack `Retry-After`. The
+scheduler takes at most 100 owners per minute for summaries, least recently
+checked first and then oldest slot, and 100 for digests, oldest due first; the
+rest wait for the next minute. A post the pacer refuses is
+not sent and does not use up one of the three attempts. One exception: a waiting
+decision whose run has no Slack thread yet is handed to the live card, which
+creates the thread and posts the decision on its normal path, outside these
+limits.
+
+**Retention.** Waiting lines hold only references (run, kind, plan revision or
+question id), never message text, and are rendered when the summary is built. A
+line already summarized or dropped is deleted after 7 days. An informational
+line that is still waiting and that no send has taken is deleted too when it is
+more than 7 days old and its owner cannot be reached at that moment
+(deactivated, Slack notifications off, or unlinked), or when its first delivery
+failure is more than 7 days old, whether or not the owner can be reached now. A
+brief unlink can therefore remove a line that was already more than 7 days old.
+A notice deferred again onto a different route (quiet hours, then
+[Digest only](#digest-only)) starts its failure count over, so a failure
+recorded on the old route cannot expire it before the digest that now holds it;
+one deferred again on the same route keeps its first-failure age.
+Open decisions are never deleted while they are open.
+
+### Daily digest
+
+The daily digest is one Slack DM a day that gathers what waits on you and what
+happened since the last one. It is off by default. Set it in **Settings →
+Notifications → Daily digest** (the switch, a time and **Save digest time**), or
+with `uzi settings slack set --digest 08:30` (`--digest off` turns it off;
+[CLI reference](./cli.md#slack-notification-settings)). Over the API it is
+`digest_at` on `PUT /api/me/slack/prefs` (`"HH:MM"` or `null`). Like every DM here
+it needs Slack notifications on and your account linked.
+
+The time is a time of day in your time zone: the zone Slack reports for your
+linked account, or **UTC** when Slack reports none or an unusable one (see
+**Time zone** under [Quiet hours](#quiet-hours); Settings shows which one the
+digest time uses). A time that does not exist on a daylight-saving day is due at the next valid
+instant, and a repeated hour sends one digest, not two. A digest time you save
+never sends for a time that has already passed today: save `08:30` at 10:00 and
+the first digest is tomorrow's, and changing the time starts over the same way.
+
+**What it contains.** A header with your local date (`Your uzi digest ·
+Tuesday 1 Dec`) and up to three sections, each listing at most 10 lines and
+ending with a link to uzi for the rest:
+
+- **Waiting on you**: the plan approvals and questions that are open now,
+  oldest wait first, each with how long it has waited and an **Open in uzi**
+  link. The header count reads `10+` when more than 10 wait, and the link
+  reads `more in uzi` with no number.
+- **Finished since the last digest**: runs that completed, failed or were
+  cancelled in the window below, with the merge request link when there is one
+  and an **Open in uzi** link. The count is capped at `1000+`, and the link
+  reads `N more in uzi` (`N+ more in uzi` past 1000).
+- **Scheduled (latest fire each)**: for each of your enabled schedules that
+  fired in the window, its latest fire: `started N`, `held (capacity)`,
+  `skipped (<reason>)` (with `, +N more` inside the parentheses when more than
+  one candidate was skipped), `nothing matched`, `nothing started` (matched
+  but nothing started) or `fired` when the fire record cannot be read. Below those come the automation
+  notices that waited under [Digest only](#digest-only), and an `N more in uzi`
+  line for fires and notices past the 10-line limit or folded into the notice
+  overflow count (see [Digest only](#digest-only)). Notices past the limit are
+  counted without being looked up, and the send still treats them as handled.
+
+Under the sections, one line gives your usage for the last 7 days, for example
+`Last 7 days: 1.2M tokens · $4.10 est. (2 subscription, 1 unreported runs)`:
+tokens always, a dollar estimate only when the metered cost is above zero, and
+the subscription and unreported run counts whenever either is nonzero, with or
+without dollars. A **Notification settings** link follows. Links open uzi, use
+the **Public base URL** (step 3) and are left out when none is set. Titles,
+repository paths and schedule names are cleaned and escaped like every other
+Slack message, so a title cannot add a link or a mention.
+
+**When no digest is sent.** If all three sections are empty, no digest is sent
+that day. Usage alone does not trigger one.
+
+**What the window covers.** Finished and Scheduled cover the time since your
+previous *posted* digest (the first digest covers about the previous 24 hours),
+but only Finished is lagged. Its window starts 5 minutes before the moment the
+previous digest was built and ends 5 minutes before this one is built, so
+windows are contiguous and a run that finished in the last few minutes before a
+digest appears in the next one. Scheduled has no lag: it runs from the moment the
+previous posted digest was built to the moment this one is built, because uzi
+keeps only each schedule's latest fire and a lag would drop a schedule that fires
+more often than every 5 minutes. A fire stamped just before a digest is built
+but saved after uzi read it can still fall between two digests, as can a gap
+between the API and database clocks. Neither window has a lower bound: after
+days without a posted digest it reaches back to the last one, and a digest whose
+result was unknown (below) does not move that start, so its lines can repeat in
+the next digest.
+
+**When it is sent.** At your time. If uzi was down, the digest can still start
+sending up to 3 hours late. The 3 hours bound when the send starts: uzi checks
+the cutoff immediately before it marks the send as started, and the final DM
+check and send preparation can push the actual Slack request slightly past 3
+hours. After the cutoff the day's digest is skipped and recorded as late, and
+notices it would have carried wait for the next digest. A digest with nothing to
+show whose reads finish after the cutoff is recorded as late, not as empty, and a
+day more than 48 hours past its time is not picked up at all. Quiet hours do not
+hold a digest: it posts at its time even inside your quiet window.
+
+**Sent at most once.** Slack gives `chat.postMessage` no way to detect a
+duplicate, so uzi accepts at most one digest per day for your account and never
+resends one whose result is unknown. Each digest is recorded before it is sent.
+If Slack definitely refused it (rate limit, bad auth, channel gone and similar),
+uzi tries it at most three times in all. If the outcome is unknown (a timeout or
+lost connection after the request, a Slack 5xx, or the API restarting mid-send),
+the digest is marked ambiguous and is **not** resent: the Digest-only notices it
+covered are treated as handled, so a lost digest can leave them unseen in
+Slack. A lost digest deletes no run or schedule from uzi: a run's live card still
+shows its current state and the web UI still shows your runs and schedules.
+Digest-only notices are DMs, not thread posts, so none of them appears on a card
+or in a thread (whether or not it names a run), and uzi's notification record
+follows its own retention, so a lost digest can leave such a notice unseen.
+
+### Digest only
+
+**Automation = Digest only** posts no DM for an automation notice (a scheduled
+run paused, a self-improvement cycle skipped, CI auto-fix or MR rework halted,
+a judge review ready). Each waits and appears under **Scheduled** in your next
+[daily digest](#daily-digest), whatever your quiet hours say. A halt notice is
+recorded as handled by preference, so uzi does not retry it as a DM.
+
+- **It needs a digest time.** Choosing Digest only with no daily digest time
+  saved is refused with "Set a daily digest time before choosing Digest only for
+  automation". In Settings, the option stays disabled until a time is saved. In
+  the CLI, pass `--digest HH:MM` in the same command.
+- **The digest stays on while it is chosen.** Turning the digest off while
+  Automation is Digest only is refused with "Choose Ping me or Off for
+  automation first". Change Automation first, or in the same save (`uzi
+  settings slack set --automation ping --digest off`).
+- **Notices wait at most 7 days.** A notice older than 7 days when a digest
+  claims its slot is dropped, including one a skipped digest released after it
+  crossed 7 days. A notice the digest has already claimed is still listed even
+  if it crosses 7 days before the message is built. Only the Slack line is dropped: uzi's notification record follows its own
+  retention. A repeated notice for the same event refreshes its age, and one
+  that moves from quiet hours to the digest also starts its failure count over
+  (see **Retention** under [Quiet hours](#quiet-hours)).
+- **Switching away.** Notices already waiting stay with the digest and are not
+  turned back into DMs when you switch to Ping me. If you then turn the digest
+  off, nothing carries them and they are dropped after 7 days. A notice already
+  queued for delivery when you switch back to Ping me can still post one DM.
+- **At most 200 wait, and the extra count is a lower bound.** Past the limit
+  (200 informational lines per owner, shared with quiet hours), the oldest fold
+  into the digest's `N more in uzi` count. That count stops growing once its
+  oldest folded notice is 7 days old, so it can under-report.
+- **Failures favour not losing the notice.** If uzi cannot read your
+  preferences at that moment, or can prove the notice was not recorded as
+  waiting, it posts the DM as under Ping me. If it cannot tell whether the
+  notice was recorded, it posts nothing.
 
 ## Markdown rendering
 
@@ -801,6 +1152,23 @@ refresh of the latest state (see
 - **A refresh can be missed.** uzi drops a change when too many are pending at
   once, and a publish can fail. The view then waits for the next change or your
   next open.
+- **Late blank views are repaired on a best-effort basis.** When uzi sends a
+  blank view (a cleared Home, the link prompt or the first placeholder) and
+  Slack's answer is lost or times out, Slack may still apply it late and wipe
+  your Home. For the next 24 hours uzi therefore does not skip a refresh for
+  that member as unchanged. A refresh republishes against the newest view
+  hash uzi holds (an open can supply a newer one than Slack last
+  acknowledged), or starts over from a placeholder when it holds none. If
+  Slack reports a conflict, uzi reads and publishes your Home once more; a
+  conflict only says the view changed, not that it is blank. This needs an
+  open or a run change to trigger it, and is forgotten on an `api` restart,
+  when the member drops out of the tracked set or when the Slack installation
+  changes. After 24 hours the usual unchanged-view skip resumes, though an
+  unchanged refresh still republishes while no fingerprint is recorded (a
+  publish inside the window records none; a later successful publish of
+  changed content records one). A second conflict ends that
+  refresh; a later open tries again. The conflict retry skips the 10-second
+  pacing but stays within the Slack rate limit.
 
 ### Thread links
 
@@ -957,6 +1325,35 @@ the count:
   rows of an installation uzi no longer holds, which nothing clears (see
   [Replacing the Slack app](#replacing-the-slack-app)).
 
+Rolling back past the migration that adds the [daily digest](#daily-digest)
+discards every notice still waiting for a digest. A notice that waits under
+**Digest only** is already marked handled in uzi, so no older release sends it
+again, and the migration's `Down` deletes the waiting copy. To keep them, drain
+the queue first:
+
+1. Stop new Digest-only waits while keeping the digest on: move every owner's
+   automation choice off Digest only (in SQL,
+   `UPDATE slack_notify_prefs SET automation = 'ping' WHERE automation = 'digest_only';`),
+   and leave their digest time set.
+2. Let the pending digests go out at their next digest times, so the waiting
+   notices are sent and settled.
+3. Stop every `api` replica, then check that nothing is still waiting. An
+   overflow row counts only while it holds folded items and is inside the
+   7-day digest retention; older or empty overflow rows never reach a digest:
+
+   ```sql
+   SELECT count(*) FROM slack_deferred_items
+   WHERE route = 'digest' AND consumed_at IS NULL
+     AND (class <> 'overflow' OR (folded > 0 AND created_at >= now() - interval '7 days'));
+   ```
+
+4. Run the `Down` only when the count is 0.
+
+If you cannot drain the queue, the `Down` discards those pending Slack
+deliveries; the notifications stay in uzi itself. Do not re-send a digest whose
+send outcome is unknown (a claim left `ambiguous`): Slack may already have
+posted it.
+
 ## Good to know
 
 - **Privacy**: the `users:read.email` scope lets uzi resolve workspace
@@ -964,11 +1361,23 @@ the count:
   run status metadata (status, repository paths, issue numbers and titles, MR
   links, failure reasons) leaves the box for Slack's cloud — nothing
   sensitive, but it's no longer loopback-only once enabled. The [live run
-  card](#using-it) adds the progress, current milestone and phase, Now note,
-  last activity (agent, tool and detail), times, harness and model, token
-  counts and cost; these come from the run's own page, go only to your own
-  1:1 DM, and get the same credential-pattern scrub as every other message
-  (a secret quoted verbatim into a Now note or tool detail is not caught). When a repo roster
+  card](#using-it) adds run state from the run's own page; these go only to
+  your own 1:1 DM and get the same credential-pattern scrub as every other
+  message (a secret quoted verbatim into a Now note or tool detail is not
+  caught). On an active card the compact default (see [Run card
+  details](#run-card-details)) leaves out the Now note; the last activity (its
+  time, agent, tool and detail); and, from the details line, the start time,
+  budget, harness and model, tokens and cost. Turning on **Show run details**
+  sends them. Both modes send, among other things: status, progress,
+  milestone and phase; the plan; the health flag, and the deadline when shown;
+  the PR link; the footer's Updated time (which can follow activity, Now note
+  and usage times); body lines with their timestamps, and the harness where a
+  line names it (for example limit waits); the card's hold lines and queue
+  reason; the Extend button's value (start time, budget and extension data, or the
+  park's timestamp and extension data in wall-park mode) when Extend is offered; the finished card's usage line (tokens and cost);
+  and App Home (per-run times, held lines, failure reasons, PR links, its
+  Updated time, and the seven-day tokens and cost line). The setting does not
+  make times opt-in. When a repo roster
   is detected in `.claude/agents/` or `.codex/agents/`, its folder and agent
   **names** (short kebab-case identifiers, at most 16, ≤64 chars each) also
   appear in the gate DM so you can choose that roster. Directory existence

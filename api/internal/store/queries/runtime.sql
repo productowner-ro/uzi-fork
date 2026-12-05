@@ -1800,7 +1800,12 @@ WITH checker_template_pins AS MATERIALIZED (
                -- additionally needs 'isolated_job_v1', so a lane worker released before profile-bound jobs
                -- (isolated_fetch_v1 + job_runner_v1 only) never claims one. Same OUTSIDE-the-bypasses rule;
                -- the lane clause below (isolated_lane + isolated_fetch_v1) is unchanged.
-               AND (r.egress_profile_id IS NULL OR 'isolated_job_v1' = ANY(@worker_protocol_caps::text[]))))
+               AND (r.egress_profile_id IS NULL OR 'isolated_job_v1' = ANY(@worker_protocol_caps::text[]))
+               -- PRD #4322 M3 (the claude_provider_isolated_v1 ROLLOUT GATE): a profile-bound PROVIDER job (a site-list
+               -- job under a selected provider source) additionally needs 'claude_provider_isolated_v1', so a lane
+               -- worker released before M3 (isolated_job_v1 + claude_provider_job_v1 only) never claims one. Same
+               -- OUTSIDE-the-bypasses rule. Vendor jobs and unbound provider jobs are unchanged.
+               AND (r.model_provider_key_mode IS NULL OR r.egress_profile_id IS NULL OR 'claude_provider_isolated_v1' = ANY(@worker_protocol_caps::text[]))))
       -- PRD #1590 M2 (D2, amendment A1): keep a Codex subscription run queued while
       -- its SAME alias's account authority is on hold (D1's hold class):
       --   (1) quarantine: the linked account is quarantined and is still the run's
@@ -2098,7 +2103,9 @@ WITH checker_template_pins AS MATERIALIZED (
                          -- PRD #4322 M1b: and the claude_provider_job_v1 arm for a provider-bound job.
                          AND (r.model_provider_key_mode IS NULL OR 'claude_provider_job_v1' = ANY(p.protocol_capabilities))
                          -- PRD #1976 M1: and the isolated_job_v1 arm for a profile-bound job.
-                         AND (r.egress_profile_id IS NULL OR 'isolated_job_v1' = ANY(p.protocol_capabilities))))
+                         AND (r.egress_profile_id IS NULL OR 'isolated_job_v1' = ANY(p.protocol_capabilities))
+                         -- PRD #4322 M3: and the claude_provider_isolated_v1 arm for a profile-bound provider job.
+                         AND (r.model_provider_key_mode IS NULL OR r.egress_profile_id IS NULL OR 'claude_provider_isolated_v1' = ANY(p.protocol_capabilities))))
                 AND COALESCE(codex_admission_run_eligible_at(r.id) <= now(), true)
                 -- PRD #1590 M2 (D2, A1): mirror the claimant's account gate so a
                 -- busy worker never defers this run to a peer that cannot claim it.
@@ -3669,6 +3676,13 @@ SELECT EXISTS (
     SELECT 1 FROM run_gate_presentations
     WHERE run_id = @run_id AND presentation_id = @presentation_id
 )::boolean AS present;
+
+-- name: GetRunGatePresentationRevision :one
+-- The revision a published presentation id was allocated, or no row when the id was never
+-- published for this run. The retained same-gate handoff (issue #4158) proves the claim's
+-- id and revision against this history before it offers the gate as retainable.
+SELECT revision FROM run_gate_presentations
+WHERE run_id = @run_id AND presentation_id = @presentation_id;
 
 -- name: PublishRunGatePresentation :one
 -- A NEW presentation: allocate gate_revision + 1, bind the presentation id (NULL for an
@@ -9376,6 +9390,8 @@ ORDER BY runs.id
 FOR UPDATE OF runs;
 
 -- name: ReadoptRunsFromSnapshot :many
+-- Issue #4951: a running restore of a human-gated cross-check lead needs SetRunRunning's current
+-- payload + bound applied approval (see the WHERE); a declined row stays queued and unwritten.
 -- PRD #1390 M2b (D5, D2): restore a `queued` run-lane run the worker still lists as a LIVE entry
 -- (terminal_pending = false) at the SAME generation to its listed phase. This is a DIRECT status
 -- write (not SetRunRunning), correct because the held-state content columns (open_question_id,
@@ -9495,6 +9511,20 @@ WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AN
   AND r.claim_generation = a.claim_generation
   AND r.claim_released_at IS NULL
   AND r.id IN (SELECT run_id FROM eligible_candidates)
+  -- Issue #4951: the cross-check clause SetRunRunning applies to every entry to running (#4158).
+  -- A human-gated lead with a stored plan is promoted to running only with the current presented
+  -- payload and an applied approval bound to the current gate revision; otherwise the row is
+  -- declined (not written, stays queued). Non-running restores are never fenced here.
+  AND ((CASE WHEN a.phase = 'awaiting_followup' AND r.followup_finalize_generation = r.claim_generation
+             THEN 'running' ELSE a.phase END) <> 'running'
+       OR NOT (r.plan_cross_check_required OR r.plan_cross_check_gated) OR r.auto_approve OR r.plan_md IS NULL
+       OR (r.gate_presented_payload->>'plan_md' = r.plan_md
+           AND r.gate_presented_payload->'milestones' = COALESCE(r.milestones_candidate, 'null'::jsonb)
+           AND r.gate_presented_payload->'required_tools' = to_jsonb(ARRAY(SELECT DISTINCT tool FROM unnest(r.required_tools) AS tool ORDER BY tool))
+           AND r.gate_presented_payload->'size_class' = COALESCE(to_jsonb(NULLIF(r.size_class, '')), 'null'::jsonb)
+           AND EXISTS (SELECT 1 FROM run_user_inputs i WHERE i.run_id = r.id AND i.kind = 'approve_plan'
+               AND i.applied_at IS NOT NULL AND i.disposition IS DISTINCT FROM 'superseded'
+               AND i.gate_binding = 'bound' AND i.gate_revision = r.gate_revision)))
   AND (r.kind <> 'cross_check' OR EXISTS (
       SELECT 1 FROM locked_checks cc
       JOIN locked_parents lead ON lead.id = cc.lead_run_id
@@ -12722,7 +12752,9 @@ WHERE run.id = @run_id
            -- PRD #4322 M1b: and the claude_provider_job_v1 arm for a provider-bound job.
            AND (run.model_provider_key_mode IS NULL OR 'claude_provider_job_v1' = ANY(w.protocol_capabilities))
            -- PRD #1976 M1: and the isolated_job_v1 arm for a profile-bound job.
-           AND (run.egress_profile_id IS NULL OR 'isolated_job_v1' = ANY(w.protocol_capabilities))))
+           AND (run.egress_profile_id IS NULL OR 'isolated_job_v1' = ANY(w.protocol_capabilities))
+           -- PRD #4322 M3: and the claude_provider_isolated_v1 arm for a profile-bound provider job.
+           AND (run.model_provider_key_mode IS NULL OR run.egress_profile_id IS NULL OR 'claude_provider_isolated_v1' = ANY(w.protocol_capabilities))))
   AND (run.released_worker_id IS NULL
        OR run.released_worker_id <> w.id
        OR run.released_worker_nonce IS DISTINCT FROM w.snapshot_register_nonce)
@@ -13318,6 +13350,10 @@ WHERE r.status = 'queued'
              OR ('claude_provider_v1' = ANY(wj.protocol_capabilities) AND 'claude_provider_job_v1' = ANY(wj.protocol_capabilities)))
         -- PRD #1976 M1: and 'isolated_job_v1' for a profile-bound job (runs.egress_profile_id).
         AND (r.egress_profile_id IS NULL OR 'isolated_job_v1' = ANY(wj.protocol_capabilities))
+        -- PRD #4322 M3: and 'claude_provider_isolated_v1' for a profile-bound provider job. Inert in this query
+        -- (it filters on a top-level r.egress_profile_id IS NULL, so a profile-bound run never reaches this arm); kept so
+        -- every 'isolated_job_v1' site carries the same pair.
+        AND (r.model_provider_key_mode IS NULL OR r.egress_profile_id IS NULL OR 'claude_provider_isolated_v1' = ANY(wj.protocol_capabilities))
   ))
   )
   AND NOT EXISTS (
@@ -13596,7 +13632,10 @@ WHERE r.status = 'queued'
         AND (r.kind <> 'job' OR (NOT COALESCE(w.docker_enabled, false) AND 'job_runner_v1' = ANY(w.protocol_capabilities)
                                  AND (r.job_protocol IS NULL OR 'job_files_v1' = ANY(w.protocol_capabilities))
                                  AND (r.model_provider_key_mode IS NULL OR 'claude_provider_job_v1' = ANY(w.protocol_capabilities))
-                                 AND (r.egress_profile_id IS NULL OR 'isolated_job_v1' = ANY(w.protocol_capabilities))))
+                                 AND (r.egress_profile_id IS NULL OR 'isolated_job_v1' = ANY(w.protocol_capabilities))
+                                 -- PRD #4322 M3: inert here (this query filters on a top-level r.egress_profile_id IS NULL, so a
+                                 -- profile-bound run never reaches this arm); kept so every 'isolated_job_v1' site carries the pair.
+                                 AND (r.model_provider_key_mode IS NULL OR r.egress_profile_id IS NULL OR 'claude_provider_isolated_v1' = ANY(w.protocol_capabilities))))
   )
   AND NOT EXISTS (
       SELECT 1 FROM workers w
@@ -13718,7 +13757,10 @@ WHERE r.status = 'queued'
         AND (r.kind <> 'job' OR (NOT COALESCE(w.docker_enabled, false) AND 'job_runner_v1' = ANY(w.protocol_capabilities)
                                  AND (r.job_protocol IS NULL OR 'job_files_v1' = ANY(w.protocol_capabilities))
                                  AND (r.model_provider_key_mode IS NULL OR 'claude_provider_job_v1' = ANY(w.protocol_capabilities))
-                                 AND (r.egress_profile_id IS NULL OR 'isolated_job_v1' = ANY(w.protocol_capabilities))))
+                                 AND (r.egress_profile_id IS NULL OR 'isolated_job_v1' = ANY(w.protocol_capabilities))
+                                 -- PRD #4322 M3: inert here (this query filters on a top-level r.egress_profile_id IS NULL, so a
+                                 -- profile-bound run never reaches this arm); kept so every 'isolated_job_v1' site carries the pair.
+                                 AND (r.model_provider_key_mode IS NULL OR r.egress_profile_id IS NULL OR 'claude_provider_isolated_v1' = ANY(w.protocol_capabilities))))
         AND (r.kind = 'cross_check' OR w.max_concurrent_runs IS NULL
              OR (SELECT count(*) FROM runs r2
                   WHERE r2.worker_id = w.id
